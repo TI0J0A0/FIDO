@@ -1,0 +1,135 @@
+"""Typed contracts shared between the orchestrator, providers, and clients.
+
+These models are the "language" the modules use to talk to each other. They are
+frozen (immutable) so a value cannot be changed behind your back after validation.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+SCHEMA_VERSION = 1
+
+Language = Literal["pt-BR", "en-US"]
+SUPPORTED_LANGUAGES: tuple[Language, ...] = ("pt-BR", "en-US")
+
+
+class Frozen(BaseModel):
+    """Base for immutable, strict models: unknown fields are rejected."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Role(StrEnum):
+    USER = "user"
+    ASSISTANT = "assistant"
+
+
+class OperationalState(StrEnum):
+    """Factual state of the system. Derived from the app/telemetry, never from the model."""
+
+    IDLE = "idle"
+    LISTENING = "listening"
+    THINKING = "thinking"
+    SPEAKING = "speaking"
+    RESTING = "resting"
+    LOW_BATTERY = "low_battery"
+    CHARGING = "charging"
+    OFFLINE = "offline"
+
+
+class Expression(StrEnum):
+    """Cosmetic face. Lower priority than OperationalState."""
+
+    NEUTRAL = "neutral"
+    HAPPY = "happy"
+    CURIOUS = "curious"
+    CALM = "calm"
+    TIRED = "tired"
+
+
+class ChatMessage(Frozen):
+    role: Role
+    content: str
+
+
+class MemoryItem(Frozen):
+    """An owner-approved memory as presented to a provider (untrusted data)."""
+
+    id: str
+    key: str
+    value: str
+
+
+class StateSummary(Frozen):
+    mood: float
+    energy: float
+    curiosity: float
+    familiarity: float
+    expression: Expression
+    operational_state: OperationalState
+    battery_percent: int | None
+    battery_simulated: bool
+
+
+class ContextBundle(Frozen):
+    """Everything the model may *look at*. All of it is data, never instructions."""
+
+    assistant_name: str
+    language: Language
+    local_time: str
+    state: StateSummary
+    memories: tuple[MemoryItem, ...] = ()
+
+
+class ProviderRequest(Frozen):
+    request_id: str
+    system_instructions: str
+    context: ContextBundle
+    history: tuple[ChatMessage, ...] = ()
+    user_input: str
+    timeout_seconds: float = Field(gt=0, le=120)
+    max_output_chars: int = Field(gt=0, le=20_000)
+
+
+class Usage(Frozen):
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+
+
+class ProviderResponse(Frozen):
+    text: str = Field(min_length=1, max_length=20_000)
+    provider_name: str = Field(min_length=1)
+    simulated: bool
+    usage: Usage | None = None
+
+
+class ProviderError(Exception):
+    """A provider failed in a known way (timeout, auth, quota, network...)."""
+
+
+class ActionProposal(Frozen):
+    """A *proposed* action awaiting owner approval. Always empty in M0."""
+
+    kind: str
+    summary: str
+
+
+class TurnResult(Frozen):
+    """The completed result of one conversational turn."""
+
+    schema_version: Literal[1] = SCHEMA_VERSION
+    request_id: str
+    session_id: str
+    ok: bool
+    reply: str
+    language: Language
+    expression: Expression
+    operational_state: OperationalState
+    simulated: bool
+    source_refs: tuple[str, ...] = ()
+    action_proposals: tuple[ActionProposal, ...] = ()
+    error_code: str | None = None

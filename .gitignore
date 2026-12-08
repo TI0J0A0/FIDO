@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+
+# Secrets — never commit real keys
+.env
+.env.*
+!.env.example
+
+# FIDO local data: database, logs, exports, backups
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+exports/
+backups/
+
+# macOS
+.DS_Store

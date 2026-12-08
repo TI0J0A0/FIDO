@@ -1,0 +1,374 @@
+"""SQLite repository: sessions, messages, memories, personality state, events.
+
+Design notes for study:
+- `isolation_level=None` turns off Python's implicit transactions; we issue
+  BEGIN/COMMIT/ROLLBACK ourselves in `transaction()`, so it's obvious what is atomic.
+- `transaction()` is re-entrant: only the outermost block commits. That lets the
+  orchestrator wrap "save messages + apply event" into ONE atomic unit.
+- All SQL is parameterized (`?`). Values never get pasted into SQL strings.
+- Any sqlite3.Error is converted to StorageError after rolling back.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from importlib import resources
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from fido.core.contracts import ChatMessage, Frozen, Role
+from fido.core.events import Event
+from fido.core.personality import CoreState, Transition
+
+MIGRATION_NAME = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
+
+
+class StorageError(Exception):
+    """A database operation failed; the surrounding transaction was rolled back."""
+
+
+class MemoryRecord(Frozen):
+    id: str
+    key: str
+    value: str
+    source: Literal["owner_explicit", "model_suggestion"]
+    created_at: datetime
+    updated_at: datetime
+
+
+class EventRecord(Frozen):
+    event: Event
+    processed_at: datetime
+    reason: str
+    rule_version: str
+    before: CoreState | None
+    after: CoreState
+
+
+def _iso(value: datetime) -> str:
+    return value.isoformat()
+
+
+def _split_sql(script: str) -> list[str]:
+    """Split a migration into complete statements using SQLite's own parser check."""
+    statements, buffer = [], ""
+    for line in script.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            if buffer.strip():
+                statements.append(buffer.strip())
+            buffer = ""
+    if buffer.strip() and not all(
+        ln.strip().startswith("--") or not ln.strip() for ln in buffer.splitlines()
+    ):
+        raise StorageError("migration contains an incomplete SQL statement")
+    return statements
+
+
+def available_migrations() -> list[tuple[int, str, str]]:
+    folder = resources.files("fido.memory") / "migrations"
+    found = []
+    for entry in folder.iterdir():
+        match = MIGRATION_NAME.match(entry.name)
+        if match:
+            found.append((int(match.group(1)), match.group(2), entry.read_text("utf-8")))
+    return sorted(found)
+
+
+class SQLiteRepository:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._conn = connection
+        self._conn.row_factory = sqlite3.Row
+        self._depth = 0
+
+    # ------------------------------------------------------------------ lifecycle
+
+    @classmethod
+    def open(cls, path: Path | str) -> SQLiteRepository:
+        try:
+            if str(path) == ":memory:":
+                conn = sqlite3.connect(":memory:", isolation_level=None)
+            else:
+                db = Path(path).expanduser()
+                db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                conn = sqlite3.connect(db, isolation_level=None)
+                os.chmod(db, 0o600)  # owner-only read/write
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA secure_delete = ON")  # overwrite deleted content
+            conn.execute("PRAGMA busy_timeout = 5000")
+        except (sqlite3.Error, OSError) as exc:
+            raise StorageError(f"cannot open database at {path}: {exc}") from exc
+        repo = cls(conn)
+        repo.migrate()
+        return repo
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        outermost = self._depth == 0
+        try:
+            if outermost:
+                self._conn.execute("BEGIN")
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+            if outermost:
+                self._conn.execute("COMMIT")
+        except BaseException as exc:
+            if outermost and self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            if isinstance(exc, sqlite3.Error):
+                raise StorageError(f"database error: {exc}") from exc
+            raise
+
+    def migrate(self) -> list[int]:
+        """Apply pending migrations, each in its own transaction. Returns versions applied."""
+        known = available_migrations()
+        applied_now: list[int] = []
+        try:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS schema_migrations ("
+                "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
+            )
+            applied = {r[0] for r in self._conn.execute("SELECT version FROM schema_migrations")}
+        except sqlite3.Error as exc:
+            raise StorageError(f"cannot read schema version: {exc}") from exc
+
+        newest_known = max((v for v, _, _ in known), default=0)
+        if applied and max(applied) > newest_known:
+            raise StorageError(
+                f"database schema v{max(applied)} is newer than this FIDO (v{newest_known}); "
+                "refusing to run to avoid corrupting it"
+            )
+        for version, name, sql in known:
+            if version in applied:
+                continue
+            with self.transaction():
+                for statement in _split_sql(sql):
+                    self._conn.execute(statement)
+                self._conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) "
+                    "VALUES (?, ?, datetime('now'))",
+                    (version, name),
+                )
+            applied_now.append(version)
+        return applied_now
+
+    def schema_versions(self) -> list[int]:
+        with self.transaction():
+            rows = self._conn.execute("SELECT version FROM schema_migrations ORDER BY version")
+            return [r[0] for r in rows]
+
+    # ------------------------------------------------------------------ sessions & messages
+
+    def start_session(self, provider: str, now: datetime) -> str:
+        session_id = uuid4().hex
+        with self.transaction():
+            self._conn.execute(
+                "INSERT INTO sessions (id, provider, started_at) VALUES (?, ?, ?)",
+                (session_id, provider, _iso(now)),
+            )
+        return session_id
+
+    def end_session(self, session_id: str, now: datetime) -> None:
+        with self.transaction():
+            self._conn.execute(
+                "UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
+                (_iso(now), session_id),
+            )
+
+    def add_message(
+        self, session_id: str, role: Role, content: str, now: datetime, *, simulated: bool
+    ) -> str:
+        message_id = uuid4().hex
+        with self.transaction():
+            self._conn.execute(
+                "INSERT INTO messages (id, session_id, role, content, simulated, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (message_id, session_id, role.value, content, int(simulated), _iso(now)),
+            )
+        return message_id
+
+    def recent_messages(self, session_id: str, limit: int) -> list[ChatMessage]:
+        if limit <= 0:
+            return []
+        with self.transaction():
+            rows = self._conn.execute(
+                "SELECT role, content FROM ("
+                "  SELECT seq, role, content FROM messages WHERE session_id = ? "
+                "  ORDER BY seq DESC LIMIT ?"
+                ") ORDER BY seq ASC",
+                (session_id, limit),
+            ).fetchall()
+        return [ChatMessage(role=Role(r["role"]), content=r["content"]) for r in rows]
+
+    def count_messages(self) -> int:
+        with self.transaction():
+            return self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+
+    def prune_messages(self, keep: int) -> int:
+        with self.transaction():
+            cur = self._conn.execute(
+                "DELETE FROM messages WHERE seq NOT IN "
+                "(SELECT seq FROM messages ORDER BY seq DESC LIMIT ?)",
+                (keep,),
+            )
+            return cur.rowcount
+
+    # ------------------------------------------------------------------ memories
+
+    @staticmethod
+    def _memory(row: sqlite3.Row) -> MemoryRecord:
+        return MemoryRecord(
+            id=row["id"],
+            key=row["key"],
+            value=row["value"],
+            source=row["source"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    def remember(self, key: str, value: str, now: datetime) -> tuple[MemoryRecord, str | None]:
+        """Create or edit an owner-approved memory. Returns (record, previous value)."""
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT id, value FROM memories WHERE key = ?", (key,)
+            ).fetchone()
+            if row:
+                previous = row["value"]
+                self._conn.execute(
+                    "UPDATE memories SET value = ?, source = 'owner_explicit', updated_at = ? "
+                    "WHERE id = ?",
+                    (value, _iso(now), row["id"]),
+                )
+                memory_id = row["id"]
+            else:
+                previous = None
+                memory_id = "m-" + uuid4().hex[:8]
+                self._conn.execute(
+                    "INSERT INTO memories (id, key, value, source, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 'owner_explicit', ?, ?)",
+                    (memory_id, key, value, _iso(now), _iso(now)),
+                )
+            record = self._conn.execute(
+                "SELECT * FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+        return self._memory(record), previous
+
+    def list_memories(self, limit: int | None = None) -> list[MemoryRecord]:
+        """Active, owner-approved memories, most recently updated first."""
+        with self.transaction():
+            rows = self._conn.execute(
+                "SELECT * FROM memories WHERE source = 'owner_explicit' "
+                "ORDER BY updated_at DESC, key ASC LIMIT ?",
+                (-1 if limit is None else limit,),
+            ).fetchall()
+        return [self._memory(r) for r in rows]
+
+    def get_memory(self, memory_id: str) -> MemoryRecord | None:
+        with self.transaction():
+            row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        return self._memory(row) if row else None
+
+    def forget(self, memory_id: str) -> MemoryRecord | None:
+        """Hard-delete a memory row. Returns the deleted record, or None if absent."""
+        with self.transaction():
+            row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+        return self._memory(row)
+
+    # ------------------------------------------------------------------ state & events
+
+    def load_state(self) -> CoreState | None:
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT state_json FROM personality_state WHERE id = 1"
+            ).fetchone()
+        return CoreState.model_validate_json(row["state_json"]) if row else None
+
+    def event_exists(self, event_id: str) -> bool:
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT 1 FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+        return row is not None
+
+    def record_transition(self, transition: Transition) -> bool:
+        """Insert the event and save the new state atomically. False if duplicate."""
+        e = transition.event
+        with self.transaction():
+            try:
+                self._conn.execute(
+                    "INSERT INTO events (event_id, type, source, occurred_at, processed_at, "
+                    "payload_json, reason, rule_version, before_json, after_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        e.event_id,
+                        e.type.value,
+                        e.source.value,
+                        _iso(e.occurred_at),
+                        _iso(transition.processed_at),
+                        json.dumps(e.payload, sort_keys=True),
+                        transition.reason,
+                        transition.rule_version,
+                        transition.before.model_dump_json() if transition.before else None,
+                        transition.after.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                return False  # same event_id already applied
+            self._conn.execute(
+                "INSERT INTO personality_state (id, state_json, rule_version, updated_at) "
+                "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "state_json = excluded.state_json, rule_version = excluded.rule_version, "
+                "updated_at = excluded.updated_at",
+                (
+                    transition.after.model_dump_json(),
+                    transition.rule_version,
+                    _iso(transition.processed_at),
+                ),
+            )
+        return True
+
+    def recent_events(self, limit: int = 10) -> list[EventRecord]:
+        """Most recent applied events, newest first."""
+        with self.transaction():
+            rows = self._conn.execute(
+                "SELECT * FROM events ORDER BY rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [
+            EventRecord(
+                event=Event(
+                    event_id=r["event_id"],
+                    type=r["type"],
+                    source=r["source"],
+                    occurred_at=datetime.fromisoformat(r["occurred_at"]),
+                    payload=json.loads(r["payload_json"]),
+                ),
+                processed_at=datetime.fromisoformat(r["processed_at"]),
+                reason=r["reason"],
+                rule_version=r["rule_version"],
+                before=CoreState.model_validate_json(r["before_json"])
+                if r["before_json"]
+                else None,
+                after=CoreState.model_validate_json(r["after_json"]),
+            )
+            for r in rows
+        ]
+
+    def count_events(self) -> int:
+        with self.transaction():
+            return self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]

@@ -1,0 +1,257 @@
+"""Terminal client for FIDO Core.
+
+Lines starting with "/" are explicit OWNER commands and are never sent to the
+model. Everything else is conversation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+from fido import MILESTONE, __version__
+from fido.config import ConfigError, load_config
+from fido.core.agent import FidoCore
+from fido.core.identity import IdentityError
+from fido.core.personality import CoreState, InvalidEventError, ProcessOutcome
+from fido.memory.repository import StorageError
+from fido.observability import configure_logging
+from fido.policy.rules import PolicyViolation
+
+HELP = """\
+Commands (owner actions, never sent to the model):
+  /help                         show this help
+  /state                        identity, simulated personality, telemetry, visual state
+  /remember <key> = <value>     save or edit a long-term memory (explicit only)
+  /memories                     list saved memories
+  /forget <memory_id>           delete a memory
+  /events [n]                   recent events with reasons and value changes (default 10)
+  /simulate battery <0-100|unknown>   simulated battery telemetry
+  /simulate charging on|off            simulated charger
+  /simulate idle                       go to resting state
+  /simulate discovery <topic>          simulated interest discovery (curiosity bump)
+  /exit                         quit (Ctrl-D also works)
+Anything else is a message to FIDO. Replies marked [mock] are scripted, not real AI."""
+
+_REMEMBER = re.compile(r"^(?P<key>[^=\s]+)\s*=\s*(?P<value>.+)$", re.DOTALL)
+_TRACKED = ("mood", "energy", "curiosity", "familiarity")
+
+
+def _fmt_battery(state: CoreState) -> str:
+    t = state.telemetry
+    if t.battery_percent is None:
+        level = "unknown (no telemetry)"
+    else:
+        level = f"{t.battery_percent}%" + (" [SIMULATED]" if t.simulated else "")
+    charging = "unknown" if t.charging is None else ("yes" if t.charging else "no")
+    return f"battery {level} | charging {charging}"
+
+
+def _diff(before: CoreState | None, after: CoreState) -> str:
+    if before is None:
+        return "initial state"
+    parts = []
+    for name in _TRACKED:
+        a, b = getattr(before.values, name), getattr(after.values, name)
+        if abs(a - b) >= 0.05:
+            parts.append(f"{name} {a:.1f}->{b:.1f}")
+    if before.telemetry.battery_percent != after.telemetry.battery_percent:
+        parts.append(
+            f"battery {before.telemetry.battery_percent}->{after.telemetry.battery_percent}"
+        )
+    if before.telemetry.charging != after.telemetry.charging:
+        parts.append(f"charging {before.telemetry.charging}->{after.telemetry.charging}")
+    if before.resting != after.resting:
+        parts.append(f"resting {before.resting}->{after.resting}")
+    return ", ".join(parts) or "no value changes"
+
+
+class CommandLoop:
+    def __init__(self, core: FidoCore, out: Callable[[str], None] = print) -> None:
+        self.core = core
+        self.out = out
+
+    def handle(self, line: str) -> bool:
+        """Process one input line. Returns False when the user wants to exit."""
+        line = line.strip()
+        if not line:
+            return True
+        if not line.startswith("/"):
+            self._chat(line)
+            return True
+
+        command, _, arg = line[1:].partition(" ")
+        arg = arg.strip()
+        try:
+            match command.lower():
+                case "exit" | "quit":
+                    return False
+                case "help":
+                    self.out(HELP)
+                case "state":
+                    self._state()
+                case "remember":
+                    self._remember(arg)
+                case "memories":
+                    self._memories()
+                case "forget":
+                    self._forget(arg)
+                case "events":
+                    self._events(arg)
+                case "simulate":
+                    self._simulate(arg)
+                case _:
+                    self.out(f"Unknown command /{command}. Type /help.")
+        except PolicyViolation as exc:
+            self.out(f"Refused: {exc.message}")
+        except (StorageError, InvalidEventError) as exc:
+            self.out(f"Error: {exc}. Nothing was changed.")
+        return True
+
+    # ------------------------------------------------------------------ handlers
+
+    def _chat(self, text: str) -> None:
+        result = self.core.handle_user_input(text)
+        name = self.core.identity.name
+        tag = f"{result.expression} | {result.operational_state}"
+        if result.ok:
+            self.out(f"{name} [{tag}]: {result.reply}")
+        else:
+            self.out(f"{name} [{tag}] ({result.error_code}): {result.reply}")
+
+    def _state(self) -> None:
+        s = self.core.snapshot()
+        v = s.state.values
+        provider = s.provider_name + (" (simulated responses)" if s.provider_name == "mock" else "")
+        self.out(
+            f"{s.identity_name} - identity {s.identity_version} | rules {s.rule_version}\n"
+            f"  provider     : {provider}\n"
+            f"  visual       : {s.visual.operational_state} / {s.visual.expression}\n"
+            f"  simulated    : mood {v.mood:.1f} | energy {v.energy:.1f} | "
+            f"curiosity {v.curiosity:.1f} | familiarity {v.familiarity:.1f}\n"
+            f"  telemetry    : {_fmt_battery(s.state)}\n"
+            f"  resting      : {s.state.resting}\n"
+            "  (simulated values are rule-driven numbers, not feelings)"
+        )
+
+    def _remember(self, arg: str) -> None:
+        match = _REMEMBER.match(arg)
+        if not match:
+            self.out("Usage: /remember <key> = <value>   e.g. /remember preferred_language = pt-BR")
+            return
+        record, previous = self.core.remember(match["key"], match["value"])
+        if previous is None:
+            self.out(f"Saved memory {record.id}: {record.key} = {record.value}")
+        else:
+            self.out(f"Updated memory {record.id}: {record.key} = {record.value} (was: {previous})")
+
+    def _memories(self) -> None:
+        memories = self.core.list_memories()
+        if not memories:
+            self.out("No memories saved. Use /remember <key> = <value>.")
+            return
+        self.out("Saved memories (owner_explicit):")
+        for m in memories:
+            updated = self.core.local_time(m.updated_at)
+            self.out(f"  {m.id}  {m.key} = {m.value}   (updated {updated})")
+
+    def _forget(self, arg: str) -> None:
+        if not arg:
+            self.out("Usage: /forget <memory_id>   (see /memories for IDs)")
+            return
+        record = self.core.forget(arg)
+        if record is None:
+            self.out(f"No memory with id {arg!r}. Nothing was deleted.")
+            return
+        self.out(
+            f"Forgot {record.id} ({record.key}). It is removed from the database and from future "
+            "context. Note: past conversation messages you typed, OS backups (e.g. Time Machine) "
+            "and copies of the file are not touched."
+        )
+
+    def _events(self, arg: str) -> None:
+        try:
+            limit = int(arg) if arg else 10
+        except ValueError:
+            self.out("Usage: /events [n]")
+            return
+        records = self.core.recent_events(max(1, min(limit, 100)))
+        if not records:
+            self.out("No events yet.")
+            return
+        for r in reversed(records):
+            self.out(
+                f"  {self.core.local_time(r.processed_at)}  {r.event.type:<24} "
+                f"[{r.event.source}]  {r.reason}\n"
+                f"      changes: {_diff(r.before, r.after)}"
+            )
+
+    def _simulate(self, arg: str) -> None:
+        kind, _, value = arg.partition(" ")
+        value = value.strip().lower()
+        outcome: ProcessOutcome
+        if kind == "battery":
+            if value == "unknown":
+                level = None
+            elif value.isdigit() and 0 <= int(value) <= 100:
+                level = int(value)
+            else:
+                self.out("Usage: /simulate battery <0-100|unknown>")
+                return
+            outcome = self.core.simulate_battery(level)
+        elif kind == "charging" and value in {"on", "off"}:
+            outcome = self.core.simulate_charging(value == "on")
+        elif kind == "idle":
+            outcome = self.core.simulate_idle()
+        elif kind == "discovery" and value:
+            outcome = self.core.simulate_discovery(value)
+        else:
+            self.out(
+                "Usage: /simulate battery <0-100|unknown> | charging on|off | idle | "
+                "discovery <topic>"
+            )
+            return
+        visual = self.core.snapshot().visual
+        self.out(
+            f"[simulation] {outcome.reason}\n"
+            f"  visual -> {visual.operational_state} / {visual.expression}"
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="fido", description="FIDO Core terminal (offline).")
+    parser.add_argument("--db", type=Path, help="SQLite database path (default: data/fido.db)")
+    parser.add_argument("--version", action="version", version=f"FIDO {__version__}")
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config(**({"db_path": args.db} if args.db else {}))
+        configure_logging(config.log_path)
+        core = FidoCore.create(config)
+    except (ConfigError, IdentityError, StorageError) as exc:
+        print(f"FIDO could not start: {exc}", file=sys.stderr)
+        return 2
+
+    loop = CommandLoop(core)
+    print(
+        f"FIDO {__version__} ({MILESTONE}) | provider: {core.provider.name} | db: {config.db_path}"
+    )
+    print("Offline mode: replies marked [mock] are scripted, not real AI. Type /help.")
+    try:
+        while True:
+            try:
+                line = input("you> ")
+            except EOFError:
+                print()
+                break
+            if not loop.handle(line):
+                break
+    except KeyboardInterrupt:
+        print()
+    finally:
+        core.close()
+        print("FIDO is resting. Bye! / Até mais!")
+    return 0

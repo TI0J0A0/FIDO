@@ -1,0 +1,33 @@
+# Decision log
+
+Each entry is reversible unless stated. "Spec" refers to the M0 product specification.
+
+| # | Decision | Why | Status |
+|---|---|---|---|
+| D1 | Python 3.13 via uv with `uv.lock`; `requires-python >=3.11` | uv was already installed, the lockfile is reproducible, and the venv is project-local | Adopted |
+| D2 | Plain Python, no agent framework | Spec: understand the baseline first | Adopted |
+| D3 | Stdlib `sqlite3` with manual `BEGIN/COMMIT` (`isolation_level=None`) and a re-entrant `transaction()` | Makes atomicity explicit; one turn = one transaction | Adopted |
+| D4 | `device.battery_updated {level_percent}` instead of a `device.battery_low` event | Low battery is a *derived* condition (threshold 20%) from real telemetry, so it cannot get out of sync | Adopted; threshold configurable in `PersonalityRules` |
+| D5 | Recovery uses processing time (`clock.now()`), not the event's `occurred_at` | A delayed or out-of-order event cannot cause double-counted recovery | Adopted |
+| D6 | Exponential decay toward baseline (half-life 3h) | Composable (restart-safe), never overshoots | Adopted; tune later |
+| D7 | Mood and familiarity bumps share a 10-min cooldown; energy −1 per turn | Rapid messages cannot cause dramatic mood swings | Adopted; tune in M7 |
+| D8 | Familiarity never decays | Spec: never punish absence | Firm |
+| D9 | `/remember` on an existing key **edits** it in place (shows the old value) | Simple edit semantics; history of edits deferred | Revisit in M2 (conflict review) |
+| D10 | `/forget` hard-deletes and uses `PRAGMA secure_delete=ON` | Honest deletion within our control; limits are documented | Adopted |
+| D11 | Language: explicit `preferred_language` memory wins, then a keyword heuristic, then the identity default | Deterministic and testable | Replace the heuristic in M1 |
+| D12 | Working context = current session only | Cross-session continuity should come from approved memories, not raw transcripts | Revisit in M2 |
+| D13 | `.env` is not auto-loaded; no python-dotenv | Nothing gets configured implicitly; one fewer dependency | Adopted |
+| D14 | Provider timeout is a request field that real adapters must enforce in their HTTP client | A sync mock cannot be timed out meaningfully; thread-killing is unsafe | M1 must implement |
+| D15 | Provider exceptions of any type are caught at the boundary and turned into `[fallback]` | A provider bug must never crash FIDO or corrupt state | Adopted |
+| D16 | Context rendered as JSON inside `<fido_context untrusted="true">` with `<`/`>` escaped | Stored text cannot forge the closing delimiter | Adopted; prompt-injection defense is layered, not solved |
+
+## Open issues / unresolved
+
+- **Repo not under git yet.** `.gitignore` is ready; run `git init` when you want version control.
+- **Memory relevance:** retrieval is recency-capped, not relevance-ranked. With more than 20 memories,
+  older ones are silently left out of context. M2 should add keyword scoring or categories.
+- **Secret detection** is regex-based and will miss things or produce false positives (e.g. a long
+  phone number that looks like a card).
+- **Personality tuning:** all numbers in `PersonalityRules` are first guesses.
+- **Single process:** two CLIs on the same DB would work (SQLite locking) but each has its own session; not tested.
+- **Real provider choice (M1):** verify current models, prices, and SDKs from official docs at that time; nothing is hard-coded.

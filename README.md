@@ -1,0 +1,106 @@
+# FIDO Core — v0.0.1 "Birth" (M0)
+
+FIDO (formerly LUNA) is a personal, pocket-sized AI companion. This repository is
+its **brain**: identity, memory, simulated personality, and the agent loop. The
+physical device comes later. This milestone runs **fully offline** in a terminal.
+
+> **Important:** v0.0.1 uses a deterministic **mock provider**. Replies marked
+> `[mock]` are keyword-matched templates, **not** AI reasoning. A real model
+> arrives in M1, behind explicit opt-in and a budget.
+
+## Setup (macOS)
+
+Requires Python 3.11+ (developed on 3.13) and [uv](https://docs.astral.sh/uv/)
+(`brew install uv`). Everything installs into a local `.venv/`; nothing is
+installed system-wide.
+
+```bash
+cd ~/Desktop/FIDO
+uv sync              # creates .venv with pinned deps from uv.lock (needs internet once)
+uv run pytest        # run the tests (offline)
+uv run ruff check .  # lint
+uv run python -m fido
+```
+
+Without uv: `python3.13 -m venv .venv && source .venv/bin/activate && pip install -e . pytest ruff`.
+
+## Try it
+
+```text
+you> hi
+FIDO [neutral | idle]: [mock] Hi! I'm FIDO. I'm awake and feeling neutral (simulated).
+you> /remember preferred_language = pt-BR
+Saved memory m-74cbe2bd: preferred_language = pt-BR
+you> /exit
+```
+
+Start again (`uv run python -m fido`); FIDO remembers:
+
+```text
+you> o que você lembra?
+FIDO [neutral | idle]: [mock] Você me pediu explicitamente para lembrar: preferred_language = pt-BR.
+you> /simulate battery 10
+[simulation] battery telemetry -> 10% (simulated); personality values untouched
+  visual -> low_battery / tired
+you> /simulate charging on
+you> /state
+you> /events 5
+```
+
+| Command | What it does |
+|---|---|
+| `/help` | List commands |
+| `/state` | Identity, simulated values, telemetry, visual state |
+| `/remember key = value` | Save **or edit** a memory (the only way memories are created) |
+| `/memories` | List memories with IDs |
+| `/forget <id>` | Delete a memory |
+| `/events [n]` | Event log: what happened, why, and which values changed |
+| `/simulate battery <0-100\|unknown>` | Simulated telemetry (labeled `[SIMULATED]`) |
+| `/simulate charging on\|off` · `/simulate idle` · `/simulate discovery <topic>` | Other simulated events |
+| `/exit` | Quit |
+
+Use another database with `uv run python -m fido --db /path/to/test.db`.
+
+## Configuration
+
+Environment variables only (`.env` is **not** auto-loaded). See [.env.example](.env.example).
+Defaults: provider `mock`, database `data/fido.db`, log `data/fido.log`
+(metadata only), timezone `America/New_York`. Unsupported settings, such as
+`FIDO_PROVIDER=gemini`, are refused at startup with a clear error.
+
+## Architecture in 30 seconds
+
+```text
+terminal (cli.py) ──> FidoCore (core/agent.py) ──> TextProvider (providers/) [mock]
+                          │
+                          ├─ policy/rules.py        input + memory rules
+                          ├─ core/personality.py    events -> pure reducer -> new state
+                          ├─ core/prompting.py      trusted instructions vs untrusted context
+                          └─ memory/repository.py   SQLite: sessions, messages, memories,
+                                                    personality_state, events
+```
+
+More detail: [docs/architecture.md](docs/architecture.md) ·
+decisions: [docs/decisions.md](docs/decisions.md) · next steps: [docs/roadmap.md](docs/roadmap.md).
+
+## Data, privacy, and deletion
+
+- Everything lives in one local SQLite file, created owner-only (`chmod 600`) and git-ignored.
+- Memories are stored **only** via `/remember`. Ordinary conversation is never promoted to memory.
+- Obvious secrets (passwords, API keys, card numbers) are refused as memories. This
+  is a best-effort heuristic, not a guarantee.
+- `/forget` hard-deletes the row (`PRAGMA secure_delete` overwrites the freed page).
+  It does **not** touch: conversation messages where you typed the same text, Time
+  Machine or other backups, or copies of the database file. Nothing is sent to any
+  third party in M0.
+- Up to 2000 conversation messages are kept (oldest pruned first); configurable.
+- Recommendation: keep FileVault (full-disk encryption) on.
+
+## Limitations of v0.0.1
+
+- No real AI: the mock understands only a few keywords (greeting, "who are you",
+  "remember", "how are you").
+- Memory retrieval is "most recently updated, capped at 20", not relevance-ranked.
+- Working context is the current session only; cross-session continuity comes from memories.
+- No tools, web access, voice, device gateway, or autonomy (by design).
+- Single process, single owner; no concurrent clients.

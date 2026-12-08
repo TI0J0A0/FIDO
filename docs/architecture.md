@@ -1,0 +1,72 @@
+# FIDO Core architecture (v0.0.1)
+
+```mermaid
+flowchart TD
+    User[Owner] <--> CLI[cli.py: CommandLoop]
+    CLI -- "/commands (owner actions)" --> Core
+    CLI -- "plain text" --> Core[core/agent.py: FidoCore]
+    Core --> Policy[policy/rules.py]
+    Core --> Engine[core/personality.py: PersonalityEngine]
+    Core --> Prompt[core/prompting.py]
+    Core --> Provider[providers/: TextProvider, mock]
+    Engine --> Repo[(memory/repository.py: SQLite)]
+    Core --> Repo
+    Sim[/simulate commands/] -- "typed Event, source=simulation" --> Engine
+```
+
+## Dependency direction
+
+`core/*` depends only on Pydantic and the standard library. The engine talks to
+storage through the `StateStore` Protocol, and the orchestrator talks to models
+through the `TextProvider` Protocol, so either can be swapped with a test double.
+Provider SDKs (M1), FastAPI (M5), and audio libraries (M3) will live at the edges.
+
+## The agent loop: one turn
+
+`FidoCore.handle_user_input` runs this sequence:
+
+1. **Validate** input with `policy.validate_user_input`: empty, too long, or control characters are rejected.
+2. **Snapshot** state with `engine.preview()`. This applies time recovery in memory only.
+3. **Retrieve** a bounded context: up to 20 owner-approved memories and the last 12 messages of this session.
+4. **Assemble** a `ProviderRequest`. Trusted `system_instructions` are built from
+   `identity.json`. An untrusted `ContextBundle` carries memories, state, and time.
+5. **Call** the provider. It cannot write to storage or change state.
+6. **Validate** the output. Wrong type, blank, oversized, or exceptions produce a `[fallback]` result, and nothing is saved.
+7. **Persist atomically**: user message + assistant message + `conversation.completed`
+   event + new state + pruning all happen in **one SQLite transaction**. Any storage error rolls back all of it.
+8. **Return** a `TurnResult`: reply, language, expression, operational state, and a `simulated` flag.
+
+## Event-driven personality
+
+```text
+Event ──► recover(state, now) ──► apply_effect(state, event) ──► (new state, reason)
+            time-based decay          pure reducer                    │
+                                                                      ▼
+                                       repository.record_transition (one transaction):
+                                       INSERT event (PK = event_id) + UPSERT state
+```
+
+- **Idempotency:** `events.event_id` is the primary key. When an event is redelivered, the engine
+  sees that it already exists and returns `applied=False`.
+- **Recovery:** mood, energy, and curiosity decay exponentially toward baseline (3h half-life).
+  The anchor `last_recovery_at` is persisted, and exponential decay is composable, so a
+  restart cannot double-count elapsed time. Decay never overshoots baseline, so
+  elapsed time can never *inflate* a value.
+- **Clock changes:** a small backwards jump is ignored. A jump of more than 1h back re-anchors without
+  changing values. Events more than 5 min in the future are rejected.
+- **Familiarity never decays.** Being away is not punished.
+- **Telemetry is separate.** Battery and charging live in `Telemetry`, unknown (`None`) by
+  default, and are flagged `simulated` when they come from `/simulate`.
+- **Visual state:** operational state comes first (charging > low_battery > resting > idle), then
+  the cosmetic expression. A low battery is decided by telemetry, never by simulated energy.
+
+## Storage schema (migration 0001)
+
+| Table | Purpose |
+|---|---|
+| `schema_migrations` | Applied migration versions; refuses DBs from a newer FIDO |
+| `sessions` | One row per CLI run |
+| `messages` | Bounded transcript (`seq` ordering, pruned to max) |
+| `memories` | Owner-approved facts (`source='owner_explicit'`); `model_suggestion` reserved for M2 |
+| `personality_state` | Single row: current `CoreState` JSON |
+| `events` | Append-only audit: type, source, reason, rule version, before/after JSON |

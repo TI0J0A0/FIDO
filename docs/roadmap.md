@@ -1,0 +1,24 @@
+# Roadmap
+
+| Milestone | Goal | Status |
+|---|---|---|
+| **M0: Birth** | Offline CLI, identity, mock model, SQLite, event-driven personality | **Done (v0.0.1)** |
+| M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | Next |
+| M2: Memory evolution | Relevance retrieval, review/edit/export, interests, suggestions | Planned |
+| M3: Digital voice | Mic/speaker on the Mac, cancellation, session limits | Planned |
+| M4: Autonomy | Opt-in scheduler, quiet hours, rate limits | Planned |
+| M5: Device gateway | Authenticated API and device event simulator | Planned |
+| M6: Physical integration | ESP32-S3, display, audio, power | Planned |
+| M7: Refinement | Tuning, measurements, regression suite | Planned |
+
+## Recommended M1 plan (proposal, not started)
+
+1. **Budget first:** a `usage_records` migration, a pricing config with source URL and date,
+   per-request and daily caps (target: USD $10/month), conservative reservation before
+   each call, and fail-closed behavior when cost cannot be estimated. Test all of it with the mock.
+2. Pick **one** text provider after checking current official docs for model IDs,
+   pricing, and SDKs. Put it behind `TextProvider` in `providers/<vendor>.py`. The opt-in
+   is `FIDO_PROVIDER=<vendor>` plus an API key in the environment. It is never the default.
+3. A tool registry with typed input/output, permission category, and timeout. First tools:
+   `local_time`, `read_fido_state`. Cap tool rounds per turn.
+4. Keep every existing mock test passing. Real-provider tests are opt-in and marked, and never run in CI by default.
