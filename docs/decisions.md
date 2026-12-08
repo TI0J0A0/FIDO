@@ -20,10 +20,10 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D14 | Provider timeout is a request field that real adapters must enforce in their HTTP client | A sync mock cannot be timed out meaningfully; thread-killing is unsafe | M1 must implement |
 | D15 | Provider exceptions of any type are caught at the boundary and turned into `[fallback]` | A provider bug must never crash FIDO or corrupt state | Adopted |
 | D16 | Context rendered as JSON inside `<fido_context untrusted="true">` with `<`/`>` escaped | Stored text cannot forge the closing delimiter | Adopted; prompt-injection defense is layered, not solved |
+| D17 | Device board: Waveshare ESP32-S3-Touch-AMOLED-2.16 (CO5300, ES8311/ES7210, AXP2101); firmware via ESP-IDF ≥5.5 + Espressif BSP | Real battery/charging telemetry via the PMU, dual mics, IMU, RTC; see [hardware.md](hardware.md) | Adopted 2026-12-08; Core stays hardware-independent |
 
 ## Open issues / unresolved
 
-- **Repo not under git yet.** `.gitignore` is ready; run `git init` when you want version control.
 - **Memory relevance:** retrieval is recency-capped, not relevance-ranked. With more than 20 memories,
   older ones are silently left out of context. M2 should add keyword scoring or categories.
 - **Secret detection** is regex-based and will miss things or produce false positives (e.g. a long

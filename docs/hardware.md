@@ -1,0 +1,109 @@
+# Hardware: Waveshare ESP32-S3-Touch-AMOLED-2.16
+
+Chosen board for the FIDO Device (bought 2026-12-07). Facts below come from the
+official Waveshare docs and Espressif component registry, read 2026-12-08. Anything
+marked **verify** was not stated in the docs and must be checked on the real board.
+
+Sources:
+- Wiki: https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-2.16
+- Flashing: https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-2.16/Firmware-Flashing
+- Demo code: https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-2.16
+- BSP: https://components.espressif.com/components/waveshare/esp32_s3_touch_amoled_2_16 (v2.0.2)
+
+## What is on the board
+
+| Part | Chip | Notes |
+|---|---|---|
+| SoC | ESP32-S3R8 | dual-core up to 240 MHz, 8 MB PSRAM (in-package) |
+| Flash | 16 MB NOR | |
+| Display | 2.16" AMOLED 480x480, **CO5300** over QSPI | |
+| Touch | **CST9220** over I2C | INT GPIO11, RESET GPIO40 |
+| Speaker codec | **ES8311** | amp enable `PA_CTRL` = GPIO46; amp chip and speaker connector: **verify** |
+| Microphones | **ES7210** ADC, dual-mic design | I2S: MCLK 42, BCLK 9, LRCK 45, DSDIN 8, ASDOUT 10 |
+| Power / charger | **AXP2101** PMU over I2C | battery %, voltage, charging, VBUS readable in software (XPowersLib) |
+| Battery | MX1.25 2-pin, 3.7 V Li-ion/LiPo | polarity and whether one is included: **verify** |
+| IMU | QMI8658 | INT GPIO17/21 -> future `device.motion_detected` |
+| RTC | PCF85063ATL | INT GPIO13 -> keeps time in sleep |
+| Storage | microSD slot (SPI) | CMD 1, CLK 2, D0 3, CS 41 |
+| Buttons | BOOT = GPIO0, PWR = PMU `PWRON`, user = GPIO18 | GPIO18 -> manual wake path before wake word |
+| USB | Type-C, native ESP32-S3 USB (GPIO19/20) | no UART bridge chip; appears as `/dev/cu.usbmodem*` on macOS |
+
+Shared I2C bus on GPIO14/15 (touch, PMU, IMU, RTC, codecs). Do not reuse
+GPIO19/20 (USB) or GPIO0 (boot strapping).
+
+## How it maps to FIDO Core
+
+| Board capability | FIDO event / feature | Milestone |
+|---|---|---|
+| AXP2101 battery % | `device.battery_updated` (real, `source=device`) | M5 |
+| AXP2101 charge/VBUS | `device.charging_started` / `stopped` | M5 |
+| User button GPIO18 | `device.button_pressed` (manual wake) | M5/M6 |
+| ES7210 dual mics | push-to-talk capture, later local wake word | M3/M6 |
+| ES8311 + amp | TTS playback | M3/M6 |
+| QMI8658 IMU | `device.motion_detected` (e.g. pick-up to wake) | M6 |
+| AMOLED + touch | expression contract (`idle`, `listening`, ... / `happy`, `tired`...) | M6 |
+
+The firmware only reports facts it measures. The Core never invents telemetry, and
+nothing in M0–M4 depends on this board being connected.
+
+## Software versions (per Waveshare)
+
+- **ESP-IDF v5.5 or newer** (screenshots use v5.5.2). Older versions may fail to build.
+- ESP-IDF examples use LVGL v9; the Arduino examples need **LVGL v8.4.0** (v9 breaks them).
+- Arduino examples: Arduino-ESP32 3.3.5 package, GFX Library for Arduino 1.6.4,
+  SensorLib 0.3.3, XPowersLib 0.2.6.
+- Decision: use **ESP-IDF + the Espressif BSP** for FIDO firmware (matches the spec's
+  ESP-IDF/C++ direction); Arduino examples only as quick hardware checks.
+
+## Toolchain on this Mac (installed 2026-12-08)
+
+- Homebrew: `cmake`, `ninja`, `dfu-util`
+- ESP-IDF **v5.5.6** at `~/esp/esp-idf-v5.5.6` (target `esp32s3`); tools and Python venv
+  in `~/.espressif` (Python 3.13). Lives outside this repo on purpose.
+
+Activate it in each new terminal (it is not activated automatically). The first line is
+required because macOS's built-in `python3` is 3.9, while the tools were installed for 3.13;
+without it `export.sh` fails with "Python virtual environment ... py3.9 ... not found":
+
+```bash
+export IDF_PYTHON_ENV_PATH=~/.espressif/python_env/idf5.5_py3.13_env
+. ~/esp/esp-idf-v5.5.6/export.sh
+```
+
+Optional shortcut in `~/.zshrc`:
+`alias get_idf='export IDF_PYTHON_ENV_PATH=~/.espressif/python_env/idf5.5_py3.13_env; . ~/esp/esp-idf-v5.5.6/export.sh'`
+
+Verified 2026-12-08: `hello_world` builds for `esp32s3` (no board needed).
+
+Quick toolchain check (no board needed):
+
+```bash
+cp -r $IDF_PATH/examples/get-started/hello_world ~/esp/hello_world
+cd ~/esp/hello_world && idf.py set-target esp32s3 && idf.py build
+```
+
+With the board connected: `idf.py -p /dev/cu.usbmodemXXXX flash monitor` (exit monitor with `Ctrl-]`).
+
+## Arrival-day checklist
+
+1. Inspect the board: battery connector, speaker connector, and whether a battery came in the box.
+2. **First power-on WITHOUT battery**, over a USB-C *data* cable. The factory demo should
+   start; try the touch and the screen.
+3. Check macOS sees it: `ls /dev/cu.usbmodem*`.
+4. **Back up the factory flash** before flashing anything (with ESP-IDF installed):
+   `esptool.py --chip esp32s3 -p /dev/cu.usbmodemXXXX read_flash 0 0x1000000 factory_backup.bin`
+   Keep the backup outside the repo (it is git-ignored only if under `data/` or `backups/`).
+5. If flashing fails with "Waiting for power-on sync": hold **BOOT**, power-cycle, release.
+6. Build and flash ESP-IDF `hello_world` to prove the toolchain works.
+7. Run the Waveshare examples, in this order: PMU/battery readout, display/LVGL, then audio.
+8. Only then connect a battery: check the **polarity** of the MX1.25 plug against the board
+   silkscreen (third-party LiPo cables are often reversed). Never leave a charging LiPo
+   unattended until you've measured the charge current and temperature.
+
+## Open questions to verify on the real board
+
+- Speaker connector type and amplifier power; is a speaker included?
+- Is a battery included with SKU 33969 vs 33970 ("-EN")?
+- Actual battery percentage accuracy from the AXP2101 (it needs calibration/learning).
+- Microphone placement and quality at 1 m (for M3/M6).
+- Idle and deep-sleep current draw (measure, don't assume).
