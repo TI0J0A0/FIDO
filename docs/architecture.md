@@ -29,7 +29,9 @@ audio libraries (M3) will also live at the edges.
 
 1. **Validate** input with `policy.validate_user_input`: empty, too long, or control characters are rejected.
 2. **Snapshot** state with `engine.preview()`. This applies time recovery in memory only.
-3. **Retrieve** a bounded context: up to 20 owner-approved memories and the last 12 messages of this session.
+3. **Retrieve** a bounded context: the last 12 messages of this session, plus up to 20 owner-approved
+   memories **ranked by relevance** (`memory/retrieval.py`: keyword overlap weighted by IDF, pinned keys
+   such as `preferred_language` always included, recency filling free slots). `/context <msg>` shows the picks and why.
 4. **Assemble** a `ProviderRequest`. Trusted `system_instructions` are built from
    `identity.json`. An untrusted `ContextBundle` carries memories, state, and time.
 5. **Budget gate** (`policy/budget.py`): estimate input tokens (2 chars/token, pessimistic) plus the

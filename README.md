@@ -56,6 +56,7 @@ you> /events 5
 | `/forget <id>` | Delete a memory |
 | `/events [n]` | Event log: what happened, why, and which values changed |
 | `/usage` | Provider spend today/this month vs. budget caps, plus recent calls |
+| `/context <message>` | Which memories that message would send to the model, and why |
 | `/simulate battery <0-100\|unknown>` | Simulated telemetry (labeled `[SIMULATED]`) |
 | `/simulate charging on\|off` · `/simulate idle` · `/simulate discovery <topic>` | Other simulated events |
 | `/exit` | Quit |

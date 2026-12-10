@@ -109,10 +109,11 @@ class MockProvider:
             snippet = request.user_input[:80] + ("…" if len(request.user_input) > 80 else "")
             reply = (
                 f"Ouvi você dizer: “{snippet}”. Sou só um cérebro simulado por enquanto, "
-                "então não consigo raciocinar sobre isso de verdade. Um modelo real chega no M1."
+                "então não consigo raciocinar sobre isso de verdade. Para um modelo real, use "
+                "FIDO_PROVIDER=gemini."
                 if pt
                 else f"I heard you say: “{snippet}”. I'm only a mock brain for now, so I can't "
-                "actually reason about that. A real model arrives in M1."
+                "actually reason about that. For a real model, use FIDO_PROVIDER=gemini."
             )
 
         text = f"{PREFIX} {reply}"

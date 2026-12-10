@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from fido.config import FidoConfig
 from fido.core.clock import Clock, SystemClock
 from fido.core.contracts import (
+    ChatMessage,
     ContextBundle,
     Expression,
     Frozen,
@@ -61,6 +62,7 @@ from fido.memory.repository import (
     StorageError,
     UsageRecord,
 )
+from fido.memory.retrieval import ScoredMemory, select_memories
 from fido.observability import log_event
 from fido.policy.budget import (
     BudgetLimits,
@@ -218,17 +220,18 @@ class FidoCore:
         except PolicyViolation as exc:
             return self._failure(request_id, default_lang, exc.code, exc.message)
 
-        # 2-3. snapshot state and retrieve bounded context
+        # 2-3. snapshot state and retrieve bounded, relevance-ranked context
         now = self.clock.now()
         try:
             state = self.engine.preview()
-            memories = self.repo.list_memories(limit=self.config.memory_context_limit)
+            all_memories = self.repo.list_memories()
             history = self.repo.recent_messages(self.session_id, self.config.history_limit)
         except StorageError as exc:
             log_event("turn.failed", request_id=request_id, error="storage_error")
             return self._failure(request_id, default_lang, "storage_error", _storage_msg(exc))
+        memories = [s.memory for s in self._select_memories(all_memories, text, history)]
 
-        language = resolve_language(memories, text, default_lang)
+        language = resolve_language(all_memories, text, default_lang)
         visual = derive_visual_state(state, self.engine.rules)
 
         # 4. assemble request (instructions and untrusted context stay separate)
@@ -340,6 +343,7 @@ class FidoCore:
             latency_ms=round((time.perf_counter() - started) * 1000),
             reply_chars=len(response.text),
             memories_in_context=len(memories),
+            memories_total=len(all_memories),
             cost_micro_usd=cost,
             cost_basis=basis,
             finish_reason=response.finish_reason,
@@ -507,6 +511,18 @@ class FidoCore:
 
     def list_memories(self) -> list[MemoryRecord]:
         return self.repo.list_memories()
+
+    def _select_memories(
+        self, memories: list[MemoryRecord], text: str, history: list[ChatMessage]
+    ) -> list[ScoredMemory]:
+        owner_lines = [m.content for m in history if m.role == Role.USER]
+        return select_memories(memories, text, owner_lines, limit=self.config.memory_context_limit)
+
+    def explain_context(self, text: str) -> tuple[list[ScoredMemory], int]:
+        """Which memories a message like `text` would send, and why (for /context)."""
+        memories = self.repo.list_memories()
+        history = self.repo.recent_messages(self.session_id, self.config.history_limit)
+        return self._select_memories(memories, text, history), len(memories)
 
     def forget(self, memory_id: str) -> MemoryRecord | None:
         record = self.repo.forget(memory_id.strip())

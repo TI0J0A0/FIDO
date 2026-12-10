@@ -27,11 +27,13 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D21 | Failed billable calls keep their full reservation; a missing usage report keeps the reservation as cost | The vendor may bill a request we never got an answer for | Adopted; reconcile with invoices |
 | D22 | Budget day/month follow the owner's local timezone | "Today" should mean the owner's day, not UTC | Adopted |
 | D23 | Start Gemini on the **free tier**, switch to paid near the end of the project | Owner's choice (2026-12-09). Trade-off: free-tier content may be used by Google to improve its products, so the startup banner warns, and the owner should avoid sensitive memories meanwhile. The budget still computes a *shadow cost* at paid rates, so caps and /usage stay meaningful and the switch changes nothing in code | Adopted; revisit before going paid |
+| D24 | Memory retrieval = keyword overlap weighted by IDF (accent/plural folding, pt+en stopwords); history at half weight; pinned keys always in; recency fills free slots | Explainable (`/context` shows why), stdlib-only, restart-proof (stateless over SQLite); fixes silent loss of old memories beyond 20 | Adopted (M2) |
+| D25 | Avatar v1: original cream robot-dog, one-eye visor, emotions via eye shape + posture; prototyped as dependency-free HTML/SVG driven by a numeric pose table | Readable at 480x480, cheap on AMOLED (black background), and the pose table ports to LVGL; see [avatar/README.md](../avatar/README.md) | Adopted 2026-12-09; tune on the real screen in M6 |
 
 ## Open issues / unresolved
 
-- **Memory relevance:** retrieval is recency-capped, not relevance-ranked. With more than 20 memories,
-  older ones are silently left out of context. M2 should add keyword scoring or categories.
+- **Memory relevance (partly solved in M2):** keyword + IDF ranking can't match synonyms or paraphrases
+  ("dog" will not find "puppy"). Revisit with embeddings only if this becomes a real problem.
 - **Secret detection** is regex-based and will miss things or produce false positives (e.g. a long
   phone number that looks like a card).
 - **Personality tuning:** all numbers in `PersonalityRules` are first guesses.

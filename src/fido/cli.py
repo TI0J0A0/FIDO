@@ -32,6 +32,7 @@ Commands (owner actions, never sent to the model):
   /forget <memory_id>           delete a memory
   /events [n]                   recent events with reasons and value changes (default 10)
   /usage                        provider spend vs. budget caps, and recent calls
+  /context <message>            which memories that message would send to the model, and why
   /simulate battery <0-100|unknown>   simulated battery telemetry
   /simulate charging on|off            simulated charger
   /simulate idle                       go to resting state
@@ -111,6 +112,8 @@ class CommandLoop:
                     self._events(arg)
                 case "usage":
                     self._usage()
+                case "context":
+                    self._context(arg)
                 case "simulate":
                     self._simulate(arg)
                 case _:
@@ -204,6 +207,19 @@ class CommandLoop:
                 f"[{r.event.source}]  {r.reason}\n"
                 f"      changes: {_diff(r.before, r.after)}"
             )
+
+    def _context(self, arg: str) -> None:
+        if not arg:
+            self.out("Usage: /context <message>   e.g. /context how is my robot project going?")
+            return
+        picks, total = self.core.explain_context(arg)
+        limit = self.core.config.memory_context_limit
+        self.out(f"{len(picks)} of {total} memories would be sent (limit {limit}):")
+        for p in picks:
+            score = "" if p.reason in {"pinned", "recent"} else f" score {p.score:.2f}"
+            self.out(f"  {p.memory.id}  {p.memory.key} = {p.memory.value}   [{p.reason}{score}]")
+        if total > len(picks):
+            self.out(f"  ({total - len(picks)} left out: lower relevance and older)")
 
     def _usage(self) -> None:
         u = self.core.usage_summary()
