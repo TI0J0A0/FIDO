@@ -69,7 +69,7 @@ Event ──► recover(state, now) ──► apply_effect(state, event) ──�
 - **Visual state:** operational state comes first (charging > low_battery > resting > idle), then
   the cosmetic expression. A low battery is decided by telemetry, never by simulated energy.
 
-## Storage schema (migrations 0001-0003)
+## Storage schema (migrations 0001-0004)
 
 | Table | Purpose |
 |---|---|
@@ -79,5 +79,6 @@ Event ──► recover(state, now) ──► apply_effect(state, event) ──�
 | `memories` | Owner-approved facts (`source='owner_explicit'`); `model_suggestion` reserved for M2 |
 | `personality_state` | Single row: current `CoreState` JSON |
 | `events` | Append-only audit: type, source, reason, rule version, before/after JSON |
+| `interests` | (0004) Topic weights with lazy decay, origin counts, provenance |
 | `memory_revisions` | (0003) Last 20 edits per memory; cascades on `/forget` |
 | `usage_records` | (0002) One row per provider call: reserved → completed/failed, tokens, cost in integer µUSD, pricing ref |

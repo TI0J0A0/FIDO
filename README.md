@@ -55,6 +55,7 @@ you> /events 5
 | `/memories` | List memories with IDs |
 | `/forget <id>` | Delete a memory and its edit history |
 | `/history <id>` | Edit history of a memory (last 20 changes) |
+| `/interests` | Topics FIDO grew curious about (weights, origin); `forget <topic>`, `reset` |
 | `/export [full]` | Owner-only JSON export to `exports/` (`full` adds messages and events) |
 | `/events [n]` | Event log: what happened, why, and which values changed |
 | `/usage` | Provider spend today/this month vs. budget caps, plus recent calls |
@@ -97,6 +98,14 @@ terminal (cli.py) ──> FidoCore (core/agent.py) ──> TextProvider (provide
 More detail: [docs/architecture.md](docs/architecture.md) ·
 decisions: [docs/decisions.md](docs/decisions.md) · next steps: [docs/roadmap.md](docs/roadmap.md).
 
+## Avatar
+
+FIDO's face on the device is an original character: a small cream robot-dog with one teal eye in a
+visor, ear-flaps, an antenna tail, and a chest status bar. Open [avatar/v1/index.html](avatar/v1/index.html)
+in a browser. It works offline and shows every `OperationalState` × `Expression` the Core can return,
+plus touch reactions (pat, pet, boop). Touch reactions are cosmetic and never change the Core's state.
+Details: [avatar/README.md](avatar/README.md) (decision D25).
+
 ## Data, privacy, and deletion
 
 - Everything lives in one local SQLite file, created owner-only (`chmod 600`) and git-ignored.
@@ -104,6 +113,9 @@ decisions: [docs/decisions.md](docs/decisions.md) · next steps: [docs/roadmap.m
 - Obvious secrets (passwords, API keys, card numbers) are refused as memories. This
   is a best-effort heuristic, not a guarantee.
 - Each memory keeps its last 20 edits (`/history <id>`).
+- **Interests** are learned locally from words that recur in your messages across sessions (never
+  words with digits), decay over ~2 weeks, and can be listed, forgotten, or reset with `/interests`.
+  Turn off learning with `FIDO_INTEREST_LEARNING=off`.
 - `/forget` hard-deletes the memory **and its edit history** (`PRAGMA secure_delete`
   overwrites the freed pages). It does **not** touch: conversation messages where you
   typed the same text, exports, Time Machine or other backups, copies of the database

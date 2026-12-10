@@ -69,6 +69,15 @@ def conversation_topics(text: str, rules: InterestRules) -> set[str]:
 
 
 def normalize_topic(raw: str) -> str:
-    """Discovery topics may be phrases ("Quantum Computing" -> "quantum computing")."""
-    words = tokenize_ordered(raw) or [_SPACES.sub(" ", raw.strip().lower())]
+    """Normalize a discovery topic so it can meet conversation topics.
+
+    One word is normalized exactly like conversation words ("Volcanoes" -> "volcanoe"),
+    so a discovery and later mentions add up. Phrases are usually names, so their words
+    stay whole ("James Webb" -> "james webb", not "jame webb").
+    """
+    whole = tokenize_ordered(raw, stem=False)
+    if len(whole) == 1:
+        words = tokenize_ordered(raw)
+    else:
+        words = whole or [_SPACES.sub(" ", raw.strip().lower())]
     return " ".join(words)[:80]

@@ -96,7 +96,7 @@ def test_basic_export_is_owner_only_and_complete(xcore: FidoCore) -> None:
     xcore.handle_user_input("hi")
 
     path, counts = xcore.export()
-    assert counts == {"memories": 1}
+    assert counts == {"memories": 1, "interests": 0}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert path.parent == xcore.config.export_dir
 
@@ -153,7 +153,7 @@ def test_history_and_export_commands(xcore: FidoCore) -> None:
 
     out.clear()
     loop.handle("/export")
-    assert out[0].startswith("Exported 1 memories to ") and "owner-only" in out[0]
+    assert out[0].startswith("Exported 1 memories, 0 interests to ") and "owner-only" in out[0]
 
     out.clear()
     loop.handle("/export everything")

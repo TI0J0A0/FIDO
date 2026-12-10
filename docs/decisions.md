@@ -31,6 +31,8 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D25 | Avatar v1: original cream robot-dog, one-eye visor, emotions via eye shape + posture; prototyped as dependency-free HTML/SVG driven by a numeric pose table | Readable at 480x480, cheap on AMOLED (black background), and the pose table ports to LVGL; see [avatar/README.md](../avatar/README.md) | Adopted 2026-12-09; tune on the real screen in M6 |
 | D26 | Memory edits keep a bounded history (20 revisions) that `/forget` deletes via `ON DELETE CASCADE`; no tombstone is kept | "Forget" must mean forget: a history that outlived deletion would keep the value (and even the key can be sensitive) | Adopted (M2) |
 | D27 | `/export` writes plaintext JSON with `O_CREAT\|O_EXCL` + mode 0600; `basic` vs `full` scope | Owner-only from the first byte, never overwrites; transcripts are opt-in because they are the most sensitive part | Adopted (M2); encryption deliberately not invented |
+| D28 | Interests: a word in the owner's messages adds +1 at most once per session, a discovery adds +2; promoted at weight 2.5; half-life 14 days computed lazily; top 5 go into context; max 100 topics; words with digits never learned; `FIDO_INTEREST_LEARNING=off` disables conversation learning | Recurrence across sessions, not one chatty evening, makes an interest; slow state kept apart from mood; inspectable (`/interests`), forgettable, resettable | Adopted (M2); thresholds are first guesses |
+| D29 | Tests run in their own tmp working directory (autouse fixture) | A test once wrote an export into the repo's `exports/`; relative default paths must never touch the repo | Firm |
 
 ## Open issues / unresolved
 

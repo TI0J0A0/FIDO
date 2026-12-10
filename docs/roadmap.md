@@ -4,11 +4,11 @@
 |---|---|---|
 | **M0: Birth** | Offline CLI, identity, mock model, SQLite, event-driven personality | **Done (v0.0.1)** |
 | M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | **In progress** (budget + Gemini adapter done) |
-| M2: Memory evolution | Relevance retrieval, review/edit/export, interests, suggestions | **In progress** (retrieval, history, export done) |
+| M2: Memory evolution | Relevance retrieval, review/edit/export, interests, suggestions | **In progress** (retrieval, history, export, interests done) |
 | M3: Digital voice | Mic/speaker on the Mac, cancellation, session limits | Planned |
 | M4: Autonomy | Opt-in scheduler, quiet hours, rate limits | Planned |
-| M5: Device gateway | Authenticated API and device event simulator | Planned |
-| M6: Physical integration | ESP32-S3, display, audio, power | Planned |
+| M5: Device gateway | Authenticated API and device event simulator (incl. `device.touched {region, gesture}` from the avatar, D25) | Planned |
+| M6: Physical integration | ESP32-S3, display, audio, power; port the avatar's pose table to LVGL 9 | Planned |
 | M7: Refinement | Tuning, measurements, regression suite | Planned |
 
 ## M1 plan
@@ -28,5 +28,5 @@
 
 1. **Done (2026-12-09): relevance retrieval** with explainable picks (`/context`).
 2. **Done (2026-12-09):** memory edit history (`/history`) and `/export [full]` (owner-only JSON in `exports/`).
-3. Interests: topic weight, recency, provenance, bounded decay; `/interests` and reset.
+3. **Done (2026-12-09):** interests with weight, recency, provenance, and decay; `/interests`, forget, and reset.
 4. Model-suggested memories, always pending owner approval. This needs M1's tool calling, so finish M1 step 3 first.

@@ -26,6 +26,13 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "create_connection", guard)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run each test inside its tmp dir so relative default paths (data/, exports/)
+    can never write into the repository."""
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def clock() -> FixedClock:
     return FixedClock(START)
@@ -37,8 +44,9 @@ def db_path(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def config(db_path: Path) -> FidoConfig:
-    return load_config(env={}, db_path=db_path, log_path=None)
+def config(db_path: Path, tmp_path: Path) -> FidoConfig:
+    # Every path a test can write to lives under tmp_path, never in the repo.
+    return load_config(env={}, db_path=db_path, log_path=None, export_dir=tmp_path / "exports")
 
 
 @pytest.fixture

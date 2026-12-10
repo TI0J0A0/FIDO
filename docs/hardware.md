@@ -41,7 +41,7 @@ GPIO19/20 (USB) or GPIO0 (boot strapping).
 | ES7210 dual mics | push-to-talk capture, later local wake word | M3/M6 |
 | ES8311 + amp | TTS playback | M3/M6 |
 | QMI8658 IMU | `device.motion_detected` (e.g. pick-up to wake) | M6 |
-| AMOLED + touch | expression contract (`idle`, `listening`, ... / `happy`, `tired`...) | M6 |
+| AMOLED + touch | expression contract (`idle`, `listening`, ... / `happy`, `tired`...), drawn by the avatar ([avatar/README.md](../avatar/README.md)); touches -> `device.touched` | M5/M6 |
 
 The firmware only reports facts it measures. The Core never invents telemetry, and
 nothing in M0–M4 depends on this board being connected.
