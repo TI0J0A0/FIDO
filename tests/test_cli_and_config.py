@@ -95,7 +95,7 @@ def test_config_defaults_are_offline_mock() -> None:
 @pytest.mark.parametrize(
     "env",
     [
-        {"FIDO_PROVIDER": "gemini"},
+        {"FIDO_PROVIDER": "openai"},
         {"FIDO_NETWORK_ENABLED": "true"},
         {"FIDO_TIMEZONE": "Mars/Olympus"},
         {"FIDO_HISTORY_LIMIT": "-1"},

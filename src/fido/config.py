@@ -38,7 +38,13 @@ def default_pricing_path() -> Path:
 class FidoConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    provider: Literal["mock"] = "mock"
+    provider: Literal["mock", "gemini"] = "mock"
+    # Gemini settings (used only when provider == "gemini"; the API key is NOT config).
+    gemini_model: str = Field(
+        default="gemini-3.5-flash-lite", pattern=r"^[a-z0-9][a-z0-9.\-]{2,63}$"
+    )
+    gemini_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", ""] = "MINIMAL"
+    gemini_tier: Literal["free", "paid"] = "free"
     db_path: Path = Path("data/fido.db")
     log_path: Path | None = Path("data/fido.log")
     identity_path: Path = Field(default_factory=default_identity_path)
@@ -55,14 +61,17 @@ class FidoConfig(BaseModel):
     budget_daily_usd: float = Field(default=0.50, ge=0, le=1000)
     budget_per_request_usd: float = Field(default=0.05, ge=0, le=100)
     budget_max_calls_per_day: int = Field(default=500, ge=0, le=100_000)
-    # Real network features do not exist in M0. This is a hard "no", not a toggle.
-    network_enabled: Literal[False] = False
 
     @model_validator(mode="after")
     def _budget_caps_nest(self) -> FidoConfig:
         if not (self.budget_per_request_usd <= self.budget_daily_usd <= self.budget_monthly_usd):
             raise ValueError("budget caps must satisfy per_request <= daily <= monthly")
         return self
+
+    @property
+    def network_enabled(self) -> bool:
+        """Network is used only when a real provider is explicitly chosen."""
+        return self.provider != "mock"
 
     @field_validator("timezone")
     @classmethod
@@ -82,7 +91,9 @@ _ENV_MAP = {
     "FIDO_TIMEZONE": "timezone",
     "FIDO_HISTORY_LIMIT": "history_limit",
     "FIDO_MAX_STORED_MESSAGES": "max_stored_messages",
-    "FIDO_NETWORK_ENABLED": "network_enabled",
+    "FIDO_GEMINI_MODEL": "gemini_model",
+    "FIDO_GEMINI_THINKING_LEVEL": "gemini_thinking_level",
+    "FIDO_GEMINI_TIER": "gemini_tier",
     "FIDO_MAX_OUTPUT_TOKENS": "max_output_tokens",
     "FIDO_PRICING_PATH": "pricing_path",
     "FIDO_BUDGET_MONTHLY_USD": "budget_monthly_usd",
@@ -104,15 +115,18 @@ def load_config(env: Mapping[str, str] | None = None, **overrides: Any) -> FidoC
 
     if str(values.get("log_path", "")).lower() in {"off", "none", "false"}:
         values["log_path"] = None
+    if str(values.get("gemini_thinking_level", "")).lower() in {"off", "none"}:
+        values["gemini_thinking_level"] = ""  # omit thinkingConfig from requests
     provider = values.get("provider", "mock")
     if provider not in SUPPORTED_PROVIDERS:
         raise ConfigError(
-            f"Unsupported provider {provider!r}. v0.0.1 supports only: "
-            f"{', '.join(SUPPORTED_PROVIDERS)} (offline, no cost)."
+            f"Unsupported provider {provider!r}. Supported: {', '.join(SUPPORTED_PROVIDERS)}."
         )
-    if str(values.get("network_enabled", "false")).lower() not in {"false", "0", "no"}:
-        raise ConfigError("Network features are not available in v0.0.1 (M0 is fully offline).")
-    values.pop("network_enabled", None)
+    if "FIDO_NETWORK_ENABLED" in env:
+        raise ConfigError(
+            "FIDO_NETWORK_ENABLED is not a setting. Network is used only when you choose a "
+            "real provider with FIDO_PROVIDER (the default 'mock' is fully offline)."
+        )
 
     try:
         return FidoConfig(**values)

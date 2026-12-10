@@ -66,8 +66,12 @@ Use another database with `uv run python -m fido --db /path/to/test.db`.
 
 Environment variables only (`.env` is **not** auto-loaded). See [.env.example](.env.example).
 Defaults: provider `mock`, database `data/fido.db`, log `data/fido.log`
-(metadata only), timezone `America/New_York`. Unsupported settings, such as
-`FIDO_PROVIDER=gemini`, are refused at startup with a clear error.
+(metadata only), timezone `America/New_York`. Unsupported settings are refused at
+startup with a clear error.
+
+**Real model (M1, opt-in):** `FIDO_PROVIDER=gemini` with `GEMINI_API_KEY` in your environment.
+Setup, the key-in-Keychain recipe, and the free-tier privacy trade-off are in
+[docs/providers.md](docs/providers.md). The mock stays the default and all tests run offline.
 
 **Budget (M1):** every provider call is checked and a worst-case cost is *reserved* before
 the call. Defaults: $0.05 per request, $0.50 per day, $10 per month, 500 calls per day

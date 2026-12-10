@@ -19,7 +19,9 @@ flowchart TD
 `core/*` depends only on Pydantic and the standard library. The engine talks to
 storage through the `StateStore` Protocol, and the orchestrator talks to models
 through the `TextProvider` Protocol, so either can be swapped with a test double.
-Provider SDKs (M1), FastAPI (M5), and audio libraries (M3) will live at the edges.
+The Gemini adapter (M1) uses only stdlib HTTPS and lives in `providers/gemini.py`; API keys are read
+in `providers/__init__.py` and never enter `FidoConfig`, logs, or the database. FastAPI (M5) and
+audio libraries (M3) will also live at the edges.
 
 ## The agent loop: one turn
 

@@ -1,6 +1,16 @@
 {
   "schema_version": 1,
   "currency": "USD",
-  "notes": "Rates are USD per 1M tokens. Every billable entry needs source_url and retrieved_at; re-check before trusting. An application-side budget is NOT a provider billing cap: also set limits in the provider console.",
-  "entries": []
+  "notes": "Rates are USD per 1M tokens. Every billable entry needs source_url and retrieved_at; re-check before trusting. An application-side budget is NOT a provider billing cap: also set limits in the provider console. On the Gemini free tier these rates produce a shadow cost (what it would cost on paid).",
+  "entries": [
+    {
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "input_usd_per_mtok": 0.30,
+      "output_usd_per_mtok": 2.50,
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "retrieved_at": "2026-12-09",
+      "notes": "Standard paid tier, text input. Output price includes thinking tokens (per the pricing page)."
+    }
+  ]
 }

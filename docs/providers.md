@@ -4,9 +4,9 @@ Facts read from Google's official docs on **2026-12-09**. The `ai.google.dev` UR
 to `aistudio.google.com/docs/...`. Re-check before relying on anything here: models and
 prices change.
 
-## Candidate: Gemini (recommended for M1)
+## Gemini (implemented: `providers/gemini.py`)
 
-Proposed model: **`gemini-3.5-flash-lite`**, the cheapest stable Flash-Lite model.
+Model: **`gemini-3.5-flash-lite`**, the cheapest stable Flash-Lite model.
 
 | Model | Status | Input $/1M | Output $/1M (incl. thinking) | Source |
 |---|---|---|---|---|
@@ -27,10 +27,36 @@ Proposed model: **`gemini-3.5-flash-lite`**, the cheapest stable Flash-Lite mode
   with header `x-goog-api-key`. Usage fields: `promptTokenCount`, `candidatesTokenCount`,
   `thoughtsTokenCount`, `totalTokenCount`.
 
-## Still to verify before writing the adapter
+## Using it
 
-- Exact `generationConfig.thinkingConfig` field and values for `gemini-3.5-flash-lite` on
-  `generateContent`. Docs show `thinkingLevel` (`MINIMAL`...), and the thinking page documents the newer Interactions API.
-- Whether `maxOutputTokens` includes thinking tokens on `generateContent`. It does on the Interactions API.
-- Error format and HTTP status codes (invalid key, 429 quota).
-- Plan: one real call with a throwaway prompt, run by the owner with their own key, to confirm these.
+The owner chose the **free tier** to start (D23). The budget still records a *shadow cost* at
+paid rates.
+
+1. Create a key in Google AI Studio and restrict it to the Gemini API.
+2. Store it in the macOS Keychain. This prompts for the key without echoing it or saving it to history:
+   ```bash
+   security add-generic-password -a "$USER" -s fido-gemini -w
+   ```
+3. Load it in every new terminal:
+   ```bash
+   echo 'export GEMINI_API_KEY="$(security find-generic-password -a "$USER" -s fido-gemini -w 2>/dev/null)"' >> ~/.zshrc
+   ```
+4. Check it without printing it: `[ -n "$GEMINI_API_KEY" ] && echo loaded`
+5. Run FIDO online: `FIDO_PROVIDER=gemini uv run fido`
+6. Optional live test (uses a little quota): `FIDO_LIVE_TESTS=1 uv run pytest -k live -s`
+
+Settings: `FIDO_GEMINI_MODEL` (default `gemini-3.5-flash-lite`; any other model also needs an
+entry in `config/pricing.json`, otherwise calls are refused), `FIDO_GEMINI_THINKING_LEVEL`
+(`MINIMAL` default; set it to `off` to omit the field if the API rejects it), and `FIDO_GEMINI_TIER` (`free`/`paid`).
+
+## Verified with live calls (2026-12-09, free tier)
+
+- `test_live_gemini_round_trip` passed: the reply was "I am FIDO, your software companion and personal
+  assistant.", with 474 input and 12 output tokens. Shadow cost ≈ $0.00017.
+- `generationConfig.thinkingConfig.thinkingLevel` is accepted (`MINIMAL`, `LOW`). An invalid value
+  returns HTTP 400 `INVALID_ARGUMENT`.
+- `maxOutputTokens` was respected: `finishReason: MAX_TOKENS` at 16 output tokens with a cap of 20.
+  With minimal thinking, `thoughtsTokenCount` was absent (the adapter treats that as 0).
+- Response includes `modelVersion` and `usageMetadata.serviceTier` (`"standard"`).
+- Errors are `{"error": {"code", "message", "status", "details"}}`. An unknown model returns HTTP 404
+  `NOT_FOUND`. Still unobserved: invalid key and 429 rate limit (the adapter maps them to `auth` and `rate_limited`).

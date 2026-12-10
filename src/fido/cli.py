@@ -21,6 +21,7 @@ from fido.memory.repository import StorageError
 from fido.observability import configure_logging
 from fido.policy.budget import BudgetError, format_usd
 from fido.policy.rules import PolicyViolation
+from fido.providers import ProviderSetupError
 
 HELP = """\
 Commands (owner actions, never sent to the model):
@@ -37,6 +38,11 @@ Commands (owner actions, never sent to the model):
   /simulate discovery <topic>          simulated interest discovery (curiosity bump)
   /exit                         quit (Ctrl-D also works)
 Anything else is a message to FIDO. Replies marked [mock] are scripted, not real AI."""
+
+FREE_TIER_WARNING = (
+    "Gemini FREE tier: Google may use what you send (including memories in context) to "
+    "improve its products. Avoid sensitive memories until you switch to the paid tier."
+)
 
 _REMEMBER = re.compile(r"^(?P<key>[^=\s]+)\s*=\s*(?P<value>.+)$", re.DOTALL)
 _TRACKED = ("mood", "energy", "curiosity", "familiarity")
@@ -129,7 +135,13 @@ class CommandLoop:
     def _state(self) -> None:
         s = self.core.snapshot()
         v = s.state.values
-        provider = s.provider_name + (" (simulated responses)" if s.provider_name == "mock" else "")
+        cfg = self.core.config
+        if s.provider_name == "mock":
+            provider = "mock (simulated responses)"
+        elif s.provider_name == "gemini":
+            provider = f"gemini / {cfg.gemini_model} ({cfg.gemini_tier} tier)"
+        else:
+            provider = s.provider_name
         self.out(
             f"{s.identity_name} - identity {s.identity_version} | rules {s.rule_version}\n"
             f"  provider     : {provider}\n"
@@ -203,6 +215,8 @@ class CommandLoop:
             f"  month : {format_usd(u.month_micro)} of {format_usd(lim.monthly_micro)}\n"
             f"  per request cap: {format_usd(lim.per_request_micro)}"
         )
+        if self.core.config.provider == "gemini" and self.core.config.gemini_tier == "free":
+            self.out("  (free tier: amounts are a SHADOW cost at paid rates; Google bills $0)")
         if not u.recent:
             self.out("No provider calls recorded yet.")
             return
@@ -256,7 +270,7 @@ class CommandLoop:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="fido", description="FIDO Core terminal (offline).")
+    parser = argparse.ArgumentParser(prog="fido", description="FIDO Core terminal.")
     parser.add_argument("--db", type=Path, help="SQLite database path (default: data/fido.db)")
     parser.add_argument("--version", action="version", version=f"FIDO {__version__}")
     args = parser.parse_args(argv)
@@ -265,15 +279,22 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(**({"db_path": args.db} if args.db else {}))
         configure_logging(config.log_path)
         core = FidoCore.create(config)
-    except (ConfigError, IdentityError, StorageError, BudgetError) as exc:
+    except (ConfigError, IdentityError, StorageError, BudgetError, ProviderSetupError) as exc:
         print(f"FIDO could not start: {exc}", file=sys.stderr)
         return 2
 
     loop = CommandLoop(core)
+    model = getattr(core.provider, "model", "")
     print(
-        f"FIDO {__version__} ({MILESTONE}) | provider: {core.provider.name} | db: {config.db_path}"
+        f"FIDO {__version__} ({MILESTONE}) | provider: {core.provider.name} {model} | "
+        f"db: {config.db_path}"
     )
-    print("Offline mode: replies marked [mock] are scripted, not real AI. Type /help.")
+    if config.provider == "mock":
+        print("Offline mode: replies marked [mock] are scripted, not real AI. Type /help.")
+    else:
+        print(f"ONLINE: messages are sent to {core.provider.name}. Budget: see /usage. Type /help.")
+        if config.provider == "gemini" and config.gemini_tier == "free":
+            print(FREE_TIER_WARNING)
     try:
         while True:
             try:

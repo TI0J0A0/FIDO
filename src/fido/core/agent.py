@@ -36,6 +36,7 @@ from fido.core.contracts import (
     Language,
     MemoryItem,
     OperationalState,
+    ProviderError,
     ProviderRequest,
     ProviderResponse,
     Role,
@@ -190,7 +191,7 @@ class FidoCore:
                 config=config,
                 identity=identity,
                 repository=repo,
-                provider=provider or build_provider(config.provider),
+                provider=provider or build_provider(config),
                 clock=clock or SystemClock(),
             )
         except BaseException:
@@ -271,11 +272,14 @@ class FidoCore:
             response = self._validate_response(self.provider.generate(request), request)
         except Exception as exc:  # provider boundary: never let a provider crash FIDO
             self._settle_failed_call(usage_id, decision)
-            code = (
-                "invalid_provider_output"
-                if isinstance(exc, InvalidProviderOutput | ValidationError)
-                else "provider_error"
-            )
+            detail = ""
+            if isinstance(exc, InvalidProviderOutput | ValidationError):
+                code = "invalid_provider_output"
+            elif isinstance(exc, ProviderError):
+                code = "provider_error" if exc.code == "provider_error" else f"provider_{exc.code}"
+                detail = f" ({exc.code}: {str(exc)[:200]})"
+            else:
+                code = "provider_error"
             log_event(
                 "turn.failed",
                 request_id=request_id,
@@ -285,10 +289,10 @@ class FidoCore:
             )
             message = (
                 f"[fallback] My brain (provider '{self.provider.name}') did not produce a valid "
-                "answer, so I won't guess. Nothing from this turn was saved."
+                f"answer{detail}, so I won't guess. Nothing from this turn was saved."
                 if language == "en-US"
                 else f"[fallback] Meu cérebro (provedor '{self.provider.name}') não produziu uma "
-                "resposta válida, então não vou chutar. Nada deste turno foi salvo."
+                f"resposta válida{detail}, então não vou chutar. Nada deste turno foi salvo."
             )
             return self._failure(request_id, language, code, message)
 
@@ -338,6 +342,7 @@ class FidoCore:
             memories_in_context=len(memories),
             cost_micro_usd=cost,
             cost_basis=basis,
+            finish_reason=response.finish_reason,
         )
         return TurnResult(
             request_id=request_id,

@@ -26,6 +26,7 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D20 | Fail closed: unknown price, undeclared `billable`, or any exceeded cap → no call | Spending blindly is worse than a refusal the owner can fix | Firm |
 | D21 | Failed billable calls keep their full reservation; a missing usage report keeps the reservation as cost | The vendor may bill a request we never got an answer for | Adopted; reconcile with invoices |
 | D22 | Budget day/month follow the owner's local timezone | "Today" should mean the owner's day, not UTC | Adopted |
+| D23 | Start Gemini on the **free tier**, switch to paid near the end of the project | Owner's choice (2026-12-09). Trade-off: free-tier content may be used by Google to improve its products, so the startup banner warns, and the owner should avoid sensitive memories meanwhile. The budget still computes a *shadow cost* at paid rates, so caps and /usage stay meaningful and the switch changes nothing in code | Adopted; revisit before going paid |
 
 ## Open issues / unresolved
 

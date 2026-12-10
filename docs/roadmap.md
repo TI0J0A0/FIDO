@@ -3,7 +3,7 @@
 | Milestone | Goal | Status |
 |---|---|---|
 | **M0: Birth** | Offline CLI, identity, mock model, SQLite, event-driven personality | **Done (v0.0.1)** |
-| M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | **In progress** (budget done) |
+| M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | **In progress** (budget + Gemini adapter done) |
 | M2: Memory evolution | Relevance retrieval, review/edit/export, interests, suggestions | Planned |
 | M3: Digital voice | Mic/speaker on the Mac, cancellation, session limits | Planned |
 | M4: Autonomy | Opt-in scheduler, quiet hours, rate limits | Planned |
@@ -16,7 +16,8 @@
 1. **Done (2026-12-09): budget first.** A `usage_records` migration, a pricing config with source URL and date,
    per-request and daily caps (target: USD $10/month), conservative reservation before
    each call, and fail-closed behavior when cost cannot be estimated. Test all of it with the mock.
-2. Pick **one** text provider after checking current official docs for model IDs,
+2. **Done (2026-12-09): Gemini adapter** (`gemini-3.5-flash-lite`, stdlib HTTPS, free tier first per D23).
+   Pending: confirm thinking/error details with the first live call. Original plan: pick **one** text provider after checking current official docs for model IDs,
    pricing, and SDKs. Put it behind `TextProvider` in `providers/<vendor>.py`. The opt-in
    is `FIDO_PROVIDER=<vendor>` plus an API key in the environment. It is never the default.
 3. A tool registry with typed input/output, permission category, and timeout. First tools:

@@ -108,10 +108,19 @@ class ProviderResponse(Frozen):
     provider_name: str = Field(min_length=1)
     simulated: bool
     usage: Usage | None = None
+    finish_reason: str | None = None  # vendor's reason, e.g. "STOP" or "MAX_TOKENS"
 
 
 class ProviderError(Exception):
-    """A provider failed in a known way (timeout, auth, quota, network...)."""
+    """A provider failed in a known way (timeout, auth, quota, network...).
+
+    `code` is a short machine-readable reason ("rate_limited", "auth"...). It must
+    never contain secrets; the message is shown to the owner.
+    """
+
+    def __init__(self, message: str, *, code: str = "provider_error") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class ActionProposal(Frozen):
