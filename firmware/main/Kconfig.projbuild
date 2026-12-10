@@ -1,0 +1,59 @@
+menu "FIDO device"
+
+    config FIDO_WIFI_SSID
+        string "Wi-Fi 1: network name (SSID)"
+        default ""
+        help
+            First Wi-Fi the board tries (2.4 GHz). Stored in sdkconfig, which is git-ignored.
+            Must match exactly: iPhone hotspots use a curly apostrophe (U+2019) in "'s iPhone".
+
+    config FIDO_WIFI_PASSWORD
+        string "Wi-Fi 1: password"
+        default ""
+        help
+            Stored in sdkconfig (git-ignored) and in the firmware image on the board.
+
+    config FIDO_WIFI2_SSID
+        string "Wi-Fi 2: network name (SSID), optional"
+        default ""
+        help
+            Second network (e.g. home Wi-Fi when Wi-Fi 1 is the phone hotspot). The board
+            switches to the other network when one is not found or keeps failing.
+
+    config FIDO_WIFI2_PASSWORD
+        string "Wi-Fi 2: password"
+        default ""
+
+    config FIDO_GATEWAY_URL
+        string "FIDO gateway URL"
+        default ""
+        help
+            Where the board finds `fido --gateway`, no trailing slash. Usually the Tailscale
+            Funnel address of the Mac (https://<mac>.<tailnet>.ts.net), which works from any
+            network with internet; or http://<mac-ip>:8787 on a LAN without client isolation.
+
+    config FIDO_DEVICE_TOKEN
+        string "Device token"
+        default ""
+        help
+            Same value as the Mac's Keychain item 'fido-device-token' (32+ characters).
+
+    config FIDO_TALK_BUTTON_GPIO
+        int "Push-to-talk button GPIO"
+        default 18
+        help
+            The board's user button (docs/hardware.md). Hold to talk, release to send.
+
+    config FIDO_SPEAKER_VOLUME
+        int "Speaker volume (0-100)"
+        range 0 100
+        default 70
+
+    config FIDO_MIC_GAIN_DB
+        int "Microphone gain (dB)"
+        range 0 37
+        default 30
+        help
+            The arrival test found speech quiet at 24 dB (about 4% of full scale).
+
+endmenu

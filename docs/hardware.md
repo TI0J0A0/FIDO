@@ -150,6 +150,11 @@ With the board connected: `idf.py -p /dev/cu.usbmodemXXXX flash monitor` (exit m
   - Owner **heard the chime**, so the whole playback path works: I2S → ES8311 DAC → amp (PA_CTRL GPIO46) → speaker.
   - Quirk: `bsp_extra_codec_volume_set()` never fills `*volume_set`. Use `bsp_extra_codec_volume_get()` instead.
 
+## FIDO firmware
+
+Slice 1 (offline face + battery) lives in [firmware/](../firmware/README.md); notes and BSP quirks in
+[firmware.md](firmware.md). Flashing it replaces the Waveshare demos; the factory backup above still restores Xiaozhi.
+
 ## Open questions to verify on the real board
 
 - Speaker connector type and amplifier power (a speaker is included and works).
