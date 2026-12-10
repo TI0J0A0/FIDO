@@ -100,6 +100,50 @@ With the board connected: `idf.py -p /dev/cu.usbmodemXXXX flash monitor` (exit m
    silkscreen (third-party LiPo cables are often reversed). Never leave a charging LiPo
    unattended until you've measured the charge current and temperature.
 
+## Arrival log (2026-12-09)
+
+- macOS sees the board as `/dev/cu.usbmodem101` ("USB JTAG_serial debug unit", vendor Espressif).
+  The port name may change on another USB port; always check with `ls /dev/cu.usbmodem*`.
+- `esptool flash_id`: ESP32-S3 chip rev v0.2, embedded PSRAM 8 MB, 40 MHz crystal, 16 MB quad flash at 3.3 V.
+- **Factory firmware = Xiaozhi** (open-source voice assistant), built with ESP-IDF v5.5.2, Waveshare
+  board file plus esp-brookesia UI. Its OTA endpoint is a third-party cloud server, so don't give it
+  Wi-Fi credentials if you restore it. Useful later as a reference for wiring audio and display on this board.
+- Factory flash backed up (full 16 MB, valid image header 0xE9), kept **outside the repo**:
+  `~/esp/fido-backups/factory_backup_2026-12-09.bin`,
+  sha256 `c06a7499db193c76a1d86f8fbeef7584a59019e42078f68918dc84988b623597`.
+  Restore: `esptool.py --chip esp32s3 -p /dev/cu.usbmodem101 write_flash 0 ~/esp/fido-backups/factory_backup_2026-12-09.bin`
+- `hello_world` (ESP-IDF v5.5.6) flashed and ran: "Hello world! ... esp32s3 chip with 2 CPU core(s)".
+  Note: the stock sdkconfig assumes 2 MB flash and no PSRAM. Real FIDO firmware must set 16 MB flash
+  and octal PSRAM, which the BSP/Waveshare sdkconfig defaults do.
+
+- Waveshare repo shallow-cloned to `~/esp/waveshare-amoled-2.16` (commit `4608af9`), outside this repo.
+- `examples/esp-idf/01_AXP2101` built and ran on USB-C power, **no battery** (none owned yet):
+  - PMU found at I2C 0x34. Rails: DC1 3.3 V, ALDO1/2 3.3 V, ALDO3 3.0 V, BLDO2 2.8 V, and others.
+    The example only enables measurements and sets charge to 400 mA / 4.2 V; it does not change rail voltages.
+  - `isVbusIn/isVbusGood: YES`, VBUS ≈ 5.14 V, system ≈ 3.73 V, PMU temperature ≈ 36.5 °C.
+  - `isCharging: NO`, `Charger Status: not charge`, `getBattVoltage: 0 mV`, **`battery percentage: -1`**.
+  - Firmware rule for M5: `-1`, or 0 mV with no battery detected, means **unknown**. Send
+    `level_percent: null` (never 0), matching the Core rule that missing telemetry stays unknown (see D4).
+    "USB present but not charging" must not be reported as `device.charging_started`.
+- `examples/esp-idf/02_lvgl_demo_v9` (`lv_demo_benchmark`) built and flashed. Resolved components:
+  BSP `waveshare/esp32_s3_touch_amoled_2_16` 2.0.2, LVGL 9.6.0, `esp_lcd_co5300` 2.2.0,
+  `esp_lvgl_adapter` 0.8.0. The app image is ~1.0 MB in an 8 MB app partition.
+  - Octal PSRAM detected and tested OK: 8 MB at 80 MHz, ~7.1 MB added to the heap.
+  - CO5300 panel created. Touch reports itself as **CST9217** driver, chip type 0x9220, 480x480, IRQ mode.
+  - Expected, harmless warnings: CO5300 init-sequence override, I2C pull-up notice, gesture recognition
+    disabled (single-touch only, so FIDO swipe gestures would need `LV_USE_GESTURE_RECOGNITION`).
+  - The benchmark's FPS results are shown **on screen only** (not over serial); visual check by owner: **passed** (benchmark animations render on the AMOLED).
+- `examples/esp-idf/05_Spec_Analyzer` (mic FFT on screen) built and flashed, with a temporary local
+  `FIDO_MIC` peak log added (in the clone only):
+  - ES7210 (MIC1 + MIC2) and ES8311 both open in I2S slave mode, 16 kHz, 16-bit stereo, ADC gain 24 dB.
+  - Quiet room, 15 s: both channels live and varying, peak ≈ 120–460 of 32767 (about -37 to -49 dBFS),
+    L and R nearly equal. This is the noise floor, a reference for a future voice-activity threshold.
+  - Response to loud sound: **passed**. Owner saw the bars move. Over 40 s of claps and speech, peaks rose
+    from a floor of ~75–95 to 540, 820 and **1458** (about +25 dB over the floor, roughly -27 dBFS), L ≈ R.
+  - Note for M3: at the default 24 dB gain, loud sound only reaches ~4% of full scale, so speech is fairly
+    quiet. Test a higher ES7210 input gain and/or software AGC before push-to-talk capture to the STT provider.
+  - The temporary log patch was reverted in the clone afterwards. The board still runs the patched build until reflashed.
+
 ## Open questions to verify on the real board
 
 - Speaker connector type and amplifier power; is a speaker included?
