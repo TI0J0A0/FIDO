@@ -17,6 +17,7 @@ Exactly one provider call per turn (no tool loop yet).
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from datetime import datetime
@@ -31,6 +32,8 @@ from pydantic import ValidationError
 from fido.config import FidoConfig
 from fido.core.clock import Clock, SystemClock
 from fido.core.contracts import (
+    NO_SPEECH,
+    AudioClip,
     ChatMessage,
     ContextBundle,
     Expression,
@@ -43,9 +46,15 @@ from fido.core.contracts import (
     ProviderRequest,
     ProviderResponse,
     Role,
+    SpeechRequest,
+    SpeechResponse,
+    SpeechResult,
     StateSummary,
     ToolRound,
+    TranscriptionRequest,
+    TranscriptResult,
     TurnResult,
+    transcription_prompt,
 )
 from fido.core.events import Event, EventSource, EventType, InterestPayload, new_event
 from fido.core.identity import Identity, load_identity
@@ -88,10 +97,12 @@ from fido.policy.budget import (
 )
 from fido.policy.rules import PolicyViolation, validate_memory, validate_user_input
 from fido.providers import build_provider
-from fido.providers.base import TextProvider
+from fido.providers.base import Synthesizer, TextProvider, Transcriber
 
 LANGUAGE_MEMORY_KEYS = ("preferred_language", "language")
 MAX_TOOL_CALLS_PER_ROUND = 4
+AUDIO_TOKENS_PER_SECOND = 32
+TTS_TOKENS_PER_SECOND = 25  # observed live: 79 tokens for 3.13 s
 _PT_MARKERS = {
     "oi",
     "olá",
@@ -187,6 +198,7 @@ class FidoCore:
         )
         self.engine = PersonalityEngine(repository, clock, identity.baseline, rules)
         self.interest_rules = InterestRules()
+        self._voice_turns = 0
         self.tools = tools if tools is not None else default_registry()
         self.engine.ensure_initialized()
         self._system_instructions = build_system_instructions(identity)
@@ -225,6 +237,172 @@ class FidoCore:
             self.repo.close()
 
     # ------------------------------------------------------------------ the agent loop
+
+    # ------------------------------------------------------------------ voice (M3)
+
+    @property
+    def voice_turns_used(self) -> int:
+        return self._voice_turns
+
+    def transcribe(self, clip: AudioClip) -> TranscriptResult:
+        """Speech -> text through the same budget gate as any provider call.
+
+        The audio lives only in memory and is dropped after this call. Nothing is saved:
+        the transcript becomes a normal user message only if the caller sends it.
+        """
+        request_id = uuid4().hex
+        now = self.clock.now()
+        try:
+            language = resolve_language(
+                self.repo.list_memories(), "", self.identity.languages.default
+            )
+        except StorageError as exc:
+            return TranscriptResult(
+                ok=False, language="en-US", error_code="storage_error", message=_storage_msg(exc)
+            )
+
+        def fail(code: str, en: str, pt: str) -> TranscriptResult:
+            log_event("voice.failed", request_id=request_id, error=code)
+            return TranscriptResult(
+                ok=False,
+                language=language,
+                error_code=code,
+                message=pt if language == "pt-BR" else en,
+            )
+
+        if not isinstance(self.provider, Transcriber):
+            return fail(
+                "voice_unsupported",
+                f"Provider '{self.provider.name}' can't transcribe audio.",
+                f"O provedor '{self.provider.name}' não transcreve áudio.",
+            )
+        if clip.seconds > self.config.voice_max_seconds:
+            return fail(
+                "voice_too_long",
+                f"Recording longer than {self.config.voice_max_seconds} s; not sent.",
+                f"Gravação maior que {self.config.voice_max_seconds} s; não enviei.",
+            )
+        if self._voice_turns >= self.config.voice_max_turns_per_session:
+            return fail(
+                "voice_session_limit",
+                f"Voice limit for this session reached ({self.config.voice_max_turns_per_session}"
+                " turns). Type instead, or restart FIDO.",
+                f"Limite de voz desta sessão atingido ({self.config.voice_max_turns_per_session}"
+                " turnos). Digite, ou reinicie o FIDO.",
+            )
+
+        request = TranscriptionRequest(request_id=request_id, clip=clip, language_hint=language)
+        # Audio input is billed at 32 tokens per second (docs/providers.md) plus the prompt.
+        prompt_tokens = len(transcription_prompt("Brazilian Portuguese")) // 2 + 20
+        input_tokens = math.ceil(clip.seconds * AUDIO_TOKENS_PER_SECOND) + prompt_tokens
+        try:
+            decision, usage_id = self._reserve_tokens(
+                request_id, input_tokens, request.max_output_tokens, now
+            )
+        except StorageError as exc:
+            return fail("storage_error", _storage_msg(exc), _storage_msg(exc))
+        if usage_id is None or decision.estimate is None:
+            return fail(
+                decision.code or "budget_refused",
+                f"[budget] Audio not sent: {decision.reason}. Check /usage.",
+                f"[budget] Áudio não enviado: {decision.reason}. Veja /usage.",
+            )
+        self._voice_turns += 1
+        try:
+            response = self.provider.transcribe(request)
+            if not isinstance(response, ProviderResponse):
+                raise InvalidProviderOutput("transcribe() must return a ProviderResponse")
+        except Exception as exc:  # provider boundary
+            self._settle_failed_call(usage_id, decision)
+            detail = f" ({exc.code})" if isinstance(exc, ProviderError) else ""
+            return fail(
+                "transcription_failed",
+                f"I couldn't transcribe that{detail}. Nothing was sent.",
+                f"Não consegui transcrever{detail}. Nada foi enviado.",
+            )
+        cost, basis = self._actual_cost(response, decision)
+        try:
+            self.repo.finalize_usage(
+                usage_id,
+                status="completed",
+                input_tokens=response.usage.input_tokens if response.usage else None,
+                output_tokens=response.usage.output_tokens if response.usage else None,
+                cost_micro_usd=cost,
+                cost_basis=basis,
+                now=now,
+            )
+        except StorageError:
+            log_event("usage.settle_failed", usage_id=usage_id)
+        text = " ".join(response.text.split()).strip().strip('"').strip()
+        log_event(
+            "voice.transcribed",
+            request_id=request_id,
+            seconds=round(clip.seconds, 1),
+            chars=len(text),
+            cost_micro_usd=cost,
+        )  # never the transcript itself: logs hold metadata only
+        if not text or NO_SPEECH in text.lower():
+            return fail(
+                "no_speech",
+                "I didn't catch any speech.",
+                "Não captei nenhuma fala.",
+            )
+        return TranscriptResult(
+            ok=True, text=text[:4000], language=language, simulated=response.simulated
+        )
+
+    def synthesize(self, text: str, language: Language) -> SpeechResult:
+        """FIDO's reply -> speech, through the budget gate with the provider's TTS model."""
+        request_id = uuid4().hex
+        now = self.clock.now()
+        if not isinstance(self.provider, Synthesizer):
+            return SpeechResult(ok=False, error_code="tts_unsupported")
+        text = text.strip()[:2000]
+        if not text:
+            return SpeechResult(ok=False, error_code="tts_empty")
+        model = self.provider.speech_model
+        # ~13 spoken characters per second, 25 audio tokens per second; reserve 50% extra.
+        est_seconds = len(text) / 13
+        output_tokens = math.ceil(est_seconds * TTS_TOKENS_PER_SECOND * 1.5) + 50
+        input_tokens = len(text) // 2 + 20
+        try:
+            decision, usage_id = self._reserve_tokens(
+                request_id, input_tokens, output_tokens, now, model=model
+            )
+        except StorageError as exc:
+            return SpeechResult(ok=False, error_code="storage_error", message=_storage_msg(exc))
+        if usage_id is None or decision.estimate is None:
+            return SpeechResult(
+                ok=False, error_code=decision.code or "budget_refused", message=decision.reason
+            )
+        try:
+            audio = self.provider.synthesize(
+                SpeechRequest(request_id=request_id, text=text, language=language)
+            )
+            if not isinstance(audio, SpeechResponse):
+                raise InvalidProviderOutput("synthesize() must return a SpeechResponse")
+        except Exception as exc:  # provider boundary
+            self._settle_failed_call(usage_id, decision)
+            code = exc.code if isinstance(exc, ProviderError) else type(exc).__name__
+            log_event("tts.failed", request_id=request_id, error=code)
+            return SpeechResult(ok=False, error_code="tts_failed", message=str(code))
+        cost, basis = self._actual_cost(audio, decision, model=model)
+        try:
+            self.repo.finalize_usage(
+                usage_id,
+                status="completed",
+                input_tokens=audio.usage.input_tokens if audio.usage else None,
+                output_tokens=audio.usage.output_tokens if audio.usage else None,
+                cost_micro_usd=cost,
+                cost_basis=basis,
+                now=now,
+            )
+        except StorageError:
+            log_event("usage.settle_failed", usage_id=usage_id)
+        log_event(
+            "tts.done", request_id=request_id, seconds=round(audio.seconds, 1), cost_micro_usd=cost
+        )
+        return SpeechResult(ok=True, audio=audio)
 
     def handle_user_input(self, raw_text: str) -> TurnResult:
         request_id = uuid4().hex
@@ -501,13 +679,27 @@ class FidoCore:
     ) -> tuple[Decision, str | None]:
         """Decide and, if allowed, durably reserve. Check and insert share one transaction."""
         input_tokens = estimate_input_tokens(request, len(render_context(request.context)))
+        return self._reserve_tokens(
+            request.request_id, input_tokens, request.max_output_tokens, now
+        )
+
+    def _reserve_tokens(
+        self,
+        request_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        now: datetime,
+        model: str | None = None,
+    ) -> tuple[Decision, str | None]:
+        """`model` overrides the provider's text model (e.g. its text-to-speech model)."""
+        model = model or self._provider_model
         with self.repo.transaction():
             decision = decide(
                 provider=self.provider.name,
-                model=self._provider_model,
+                model=model,
                 billable=self._provider_billable,
                 input_tokens=input_tokens,
-                output_tokens=request.max_output_tokens,
+                output_tokens=output_tokens,
                 pricing=self.pricing,
                 limits=self.limits,
                 spend=self.current_spend(now),
@@ -515,10 +707,10 @@ class FidoCore:
             if not decision.allowed or decision.estimate is None:
                 return decision, None
             usage_id = self.repo.reserve_usage(
-                request_id=request.request_id,
+                request_id=request_id,
                 session_id=self.session_id,
                 provider=self.provider.name,
-                model=self._provider_model,
+                model=model,
                 billable=self._provider_billable,
                 est_input_tokens=decision.estimate.input_tokens,
                 reserved_output_tokens=decision.estimate.output_tokens,
@@ -529,7 +721,10 @@ class FidoCore:
         return decision, usage_id
 
     def _actual_cost(
-        self, response: ProviderResponse, decision: Decision
+        self,
+        response: ProviderResponse | SpeechResponse,
+        decision: Decision,
+        model: str | None = None,
     ) -> tuple[int, Literal["reported_usage", "reservation"]]:
         """Cost from reported usage when complete; otherwise keep the full reservation."""
         assert decision.estimate is not None
@@ -539,7 +734,7 @@ class FidoCore:
         )
         if not self._provider_billable:
             return 0, "reported_usage" if complete else "reservation"
-        entry = self.pricing.lookup(self.provider.name, self._provider_model)
+        entry = self.pricing.lookup(self.provider.name, model or self._provider_model)
         if complete and entry is not None:
             assert usage is not None and usage.input_tokens is not None
             assert usage.output_tokens is not None

@@ -9,6 +9,10 @@ dependencies = [
     "pydantic>=2.7,<3",
 ]
 
+[project.optional-dependencies]
+# Push-to-talk on the Mac (M3). PortAudio is bundled in the macOS wheels.
+voice = ["sounddevice>=0.5,<0.6"]
+
 [project.scripts]
 fido = "fido.cli:main"
 

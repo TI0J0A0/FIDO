@@ -1,0 +1,80 @@
+# Device gateway
+
+`fido --gateway` runs a small authenticated HTTP API so the board (or any device) can talk to the
+Core. The board is a body, not a brain: it sends audio and measured facts; the Core decides the reply,
+the expression, and the operational state (D33).
+
+## Endpoints
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/v1/health` | none | `{"ok": true}`; used by the board's boot probe |
+| POST | `/v1/voice` | Bearer | Body: WAV, 16-bit (any rate; max `FIDO_VOICE_MAX_SECONDS`). Reply: 16 kHz mono WAV plus headers `X-Fido-Expression`, `X-Fido-State`, `X-Fido-Ok`, `X-Fido-Transcript`, `X-Fido-Reply` (percent-encoded UTF-8) |
+| POST | `/v1/events` | Bearer | One device event (`device.battery_updated`, `device.charging_changed`); `device.touched` is accepted (202) but not handled yet |
+| GET | `/v1/visual` | Bearer | The current `VisualState` |
+
+Errors are JSON `{"error": code, "message": ...}`: 400 `bad_audio`, 401, 413 (body over 1 MB), 422
+(no speech, voice limit), 429 (budget), 502 (provider or TTS failure).
+
+Reply audio is converted to **16 kHz mono** before it is sent, because the board runs its mic and
+speaker together on one I2S bus at 16 kHz (Gemini TTS answers at 24 kHz, `say` at 16 kHz).
+
+## Device token
+
+Every request except `/v1/health` needs `Authorization: Bearer <token>`. The token is 32+ characters,
+compared in constant time (`hmac.compare_digest`), and never logged; the access log never prints headers.
+
+```bash
+# create once (prints nothing)
+security add-generic-password -a "$USER" -s fido-device-token -w "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+```
+
+The same value goes into the board's `CONFIG_FIDO_DEVICE_TOKEN` (git-ignored `firmware/sdkconfig`).
+To rotate it, delete the Keychain item, create a new one, update sdkconfig, and reflash.
+
+## Running it
+
+```bash
+GEMINI_API_KEY="$(security find-generic-password -a "$USER" -s fido-gemini -w)" \
+FIDO_DEVICE_TOKEN="$(security find-generic-password -a "$USER" -s fido-device-token -w)" \
+FIDO_PROVIDER=gemini FIDO_VOICE_TTS=gemini uv run fido --gateway
+```
+
+By default it listens on `127.0.0.1:8787` only (`FIDO_GATEWAY_HOST`, `FIDO_GATEWAY_PORT`). It is
+single-threaded on purpose: FidoCore and SQLite live on one thread, and a voice turn is slow anyway.
+
+## Reaching the Mac from anywhere: Tailscale Funnel (D34)
+
+The owner's home router (Spectrum) isolates Wi-Fi clients, so the board could reach the internet but
+not the Mac on the same network. Instead of depending on the LAN, the board talks to the gateway
+**over the internet** through [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) (free on all
+plans, beta; verified 2026-12-09):
+
+```
+board (any Wi-Fi with internet) --HTTPS--> Tailscale --tunnel--> Mac 127.0.0.1:8787
+```
+
+```bash
+# once; the CLI opens an approval page the tailnet owner confirms ("Enable")
+/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --bg 8787
+/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel status
+/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --https=443 off   # stop
+```
+
+- Public URL: `https://<mac>.<tailnet>.ts.net`, set as the board's `CONFIG_FIDO_GATEWAY_URL`.
+- TLS ends on the Mac's Tailscale; the gateway itself stays on loopback, so nothing listens on the LAN.
+  The board validates the certificate with ESP-IDF's CA bundle.
+- The URL is public: anyone can reach `/v1/health`, and everything else needs the device token. The
+  Core's budget caps limit what a leaked token could spend; rotate the token if in doubt.
+- With `--bg` the Funnel survives reboots. The Mac must be on and awake; requests through Funnel appear
+  in the access log as `127.0.0.1`.
+- Funnel has non-configurable bandwidth limits; a voice turn is ~150-250 KB each way.
+
+**LAN alternative** (a router without client isolation): `FIDO_GATEWAY_HOST=0.0.0.0` and
+`CONFIG_FIDO_GATEWAY_URL=http://<mac-ip>:8787`. Plain HTTP: token and audio are readable on that network,
+and the Mac's IP can change (it did, during testing).
+
+## Measured (2026-12-09, iPhone hotspot)
+
+- Board to gateway over Funnel: first TLS handshake ~2.5 s; a voice turn (5 s of speech) answers in ~8-10 s.
+- Over the LAN (hotspot, plain HTTP): ~8 s from button release to reply audio.

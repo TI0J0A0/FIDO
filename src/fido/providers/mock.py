@@ -9,7 +9,14 @@ from __future__ import annotations
 
 import re
 
-from fido.core.contracts import Expression, ProviderRequest, ProviderResponse, ToolCall, Usage
+from fido.core.contracts import (
+    Expression,
+    ProviderRequest,
+    ProviderResponse,
+    ToolCall,
+    TranscriptionRequest,
+    Usage,
+)
 
 PREFIX = "[mock]"
 
@@ -51,6 +58,16 @@ class MockProvider:
     name = "mock"
     model = "mock-deterministic-1"
     billable = False
+
+    def transcribe(self, request: TranscriptionRequest) -> ProviderResponse:
+        """No speech recognition offline: a fixed, clearly simulated transcript."""
+        text = "que horas são?" if request.language_hint == "pt-BR" else "what time is it?"
+        return ProviderResponse(
+            text=text,
+            provider_name=self.name,
+            simulated=True,
+            usage=Usage(input_tokens=int(request.clip.seconds * 32), output_tokens=5),
+        )
 
     def generate(self, request: ProviderRequest) -> ProviderResponse:
         text = request.user_input.lower()

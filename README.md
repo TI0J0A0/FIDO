@@ -1,136 +1,241 @@
-# FIDO Core — v0.0.1 "Birth" (M0)
+# FIDO
 
-FIDO (formerly LUNA) is a personal, pocket-sized AI companion. This repository is
-its **brain**: identity, memory, simulated personality, and the agent loop. The
-physical device comes later. This milestone runs **fully offline** in a terminal.
+**A personal, pocket-sized AI companion: a Python Core (the brain) and an ESP32-S3 board (the body).**
 
-> **Important:** v0.0.1 uses a deterministic **mock provider**. Replies marked
-> `[mock]` are keyword-matched templates, **not** AI reasoning. A real model
-> arrives in M1, behind explicit opt-in and a budget.
+FIDO remembers what you ask it to, reacts with a simulated personality, answers by voice, and lives on a
+small AMOLED screen as an original robot-dog character. The Core runs on your Mac and owns everything
+that matters (memory, budget, API keys); the board only senses and expresses.
 
-## Setup (macOS)
+| | |
+|---|---|
+| **Status** | Working prototype: text and voice on the Mac, push-to-talk on the board from any Wi-Fi |
+| **Core** | Python 3.11+ · Pydantic v2 · SQLite · stdlib HTTP · no vendor SDKs |
+| **Model** | Mock by default (offline); Google Gemini opt-in, behind a fail-closed budget |
+| **Device** | Waveshare ESP32-S3-Touch-AMOLED-2.16 · ESP-IDF 5.5 · LVGL 9 |
 
-Requires Python 3.11+ (developed on 3.13) and [uv](https://docs.astral.sh/uv/)
-(`brew install uv`). Everything installs into a local `.venv/`; nothing is
-installed system-wide.
+---
+
+## Contents
+
+- [Features](#features)
+- [How it fits together](#how-it-fits-together)
+- [Quick start](#quick-start)
+- [Using FIDO](#using-fido)
+- [Voice](#voice)
+- [The device](#the-device)
+- [Configuration](#configuration)
+- [Privacy and security](#privacy-and-security)
+- [Project layout](#project-layout)
+- [Development](#development)
+- [Documentation](#documentation)
+- [Roadmap](#roadmap)
+
+## Features
+
+- **Memory you control.** Memories are created only with `/remember`, ranked by relevance when a
+  message comes in, editable with a 20-step history, exportable, and truly deleted by `/forget`.
+- **Event-driven personality.** Energy, mood, and curiosity change through typed events (battery,
+  charging, conversation, idle time) applied by a pure reducer. Every change is logged with its reason.
+- **Learned interests.** Topics that recur across sessions become interests and fade after ~2 weeks.
+- **Bounded tool use.** The model can request read-only tools; the Core validates, runs, and caps them.
+- **Budget guard.** Each provider call reserves its worst-case cost before it runs; unknown prices or
+  exceeded caps mean no call.
+- **Voice.** Push-to-talk on the Mac (`/talk`) or on the board, Gemini speech-to-text, and a natural
+  cloud voice (Gemini TTS) or offline macOS `say`.
+- **A body.** The board shows the avatar face, reacts to touch, reports real battery facts, and talks
+  to the Core over HTTPS from anywhere with internet.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    subgraph Mac["Mac: FIDO Core"]
+        CLI["Terminal<br/>(fido)"] --> Core["FidoCore<br/>agent loop"]
+        GW["Gateway<br/>fido --gateway<br/>127.0.0.1:8787"] --> Core
+        Core --> DB[("SQLite<br/>memory, events, usage")]
+        Core --> Budget["Budget gate"]
+        Budget --> Gemini["Gemini API<br/>text, STT, TTS"]
+    end
+    Board["ESP32-S3 board<br/>face, mic, speaker, battery"] -- "HTTPS + device token<br/>any Wi-Fi" --> Funnel["Tailscale Funnel"] --> GW
+```
+
+- The **Core** is hardware-independent. Storage and models sit behind Protocols, so tests use doubles.
+- The **gateway** is a small authenticated API (`/v1/voice`, `/v1/events`, `/v1/visual`).
+- **Tailscale Funnel** gives the Mac a stable public HTTPS address, so the board works on home Wi-Fi,
+  a phone hotspot, or anywhere else, even behind routers that isolate devices.
+
+Details: [docs/architecture.md](docs/architecture.md) · [docs/gateway.md](docs/gateway.md).
+
+## Quick start
+
+Requires macOS, Python 3.11+ (developed on 3.13), and [uv](https://docs.astral.sh/uv/)
+(`brew install uv`). Everything installs into a local `.venv/`.
 
 ```bash
-cd ~/Desktop/FIDO
-uv sync              # creates .venv with pinned deps from uv.lock (needs internet once)
-uv run pytest        # run the tests (offline)
-uv run ruff check .  # lint
-uv run python -m fido
+git clone https://github.com/TI0J0A0/FIDO.git && cd FIDO
+uv sync          # pinned dependencies from uv.lock
+uv run pytest    # offline test suite
+uv run fido      # start chatting (mock model, fully offline)
 ```
 
-Without uv: `python3.13 -m venv .venv && source .venv/bin/activate && pip install -e . pytest ruff`.
+To use a real model, store a Gemini API key in the Keychain and opt in
+([docs/providers.md](docs/providers.md)):
 
-## Try it
+```bash
+security add-generic-password -a "$USER" -s fido-gemini -w   # prompts for the key
+GEMINI_API_KEY="$(security find-generic-password -a "$USER" -s fido-gemini -w)" FIDO_PROVIDER=gemini uv run fido
+```
+
+## Using FIDO
 
 ```text
-you> hi
-FIDO [neutral | idle]: [mock] Hi! I'm FIDO. I'm awake and feeling neutral (simulated).
 you> /remember preferred_language = pt-BR
 Saved memory m-74cbe2bd: preferred_language = pt-BR
-you> /exit
-```
-
-Start again (`uv run python -m fido`); FIDO remembers:
-
-```text
 you> o que você lembra?
 FIDO [neutral | idle]: [mock] Você me pediu explicitamente para lembrar: preferred_language = pt-BR.
 you> /simulate battery 10
 [simulation] battery telemetry -> 10% (simulated); personality values untouched
   visual -> low_battery / tired
-you> /simulate charging on
-you> /state
-you> /events 5
 ```
 
-| Command | What it does |
+| Command | Purpose |
 |---|---|
 | `/help` | List commands |
 | `/state` | Identity, simulated values, telemetry, visual state |
-| `/remember key = value` | Save **or edit** a memory (the only way memories are created) |
-| `/memories` | List memories with IDs |
-| `/forget <id>` | Delete a memory and its edit history |
-| `/history <id>` | Edit history of a memory (last 20 changes) |
-| `/interests` | Topics FIDO grew curious about (weights, origin); `forget <topic>`, `reset` |
-| `/export [full]` | Owner-only JSON export to `exports/` (`full` adds messages and events) |
-| `/events [n]` | Event log: what happened, why, and which values changed |
-| `/usage` | Provider spend today/this month vs. budget caps, plus recent calls |
+| `/remember key = value` | Save or edit a memory (the only way memories are created) |
+| `/memories` · `/history <id>` · `/forget <id>` | List, inspect edits, hard-delete |
 | `/context <message>` | Which memories that message would send to the model, and why |
-| `/simulate battery <0-100\|unknown>` | Simulated telemetry (labeled `[SIMULATED]`) |
-| `/simulate charging on\|off` · `/simulate idle` · `/simulate discovery <topic>` | Other simulated events |
+| `/interests` | Learned topics; `forget <topic>`, `reset` |
+| `/talk` · `/voice` | Push-to-talk turn; voice status and limits |
+| `/usage` | Spend today and this month vs. caps, recent calls |
+| `/events [n]` | Event log: what happened, why, which values changed |
+| `/export [full]` | Owner-only JSON export to `exports/` |
+| `/simulate battery\|charging\|idle\|discovery …` | Simulated events, clearly labeled |
 | `/exit` | Quit |
 
-Use another database with `uv run python -m fido --db /path/to/test.db`.
+Use a separate database with `uv run fido --db /path/to/test.db`.
+
+## Voice
+
+```bash
+uv sync --extra voice    # sounddevice, for the Mac's mic and speaker
+```
+
+- **On the Mac:** `/talk` records until Enter (Ctrl-C cancels, max 15 s), transcribes with Gemini,
+  replies, and speaks.
+- **On the board:** hold the side button, speak, release.
+- **Speech output:** `FIDO_VOICE_TTS=say` (offline, default), `gemini` (more natural, voice Achird,
+  budgeted, falls back to `say`), or `off`.
+
+## The device
+
+The [firmware/](firmware/) folder holds the ESP-IDF firmware. It shows the avatar face (blinks,
+glances, reacts to touch, listens, thinks, speaks), reads the AXP2101 power chip, and talks to the Core.
+
+```bash
+cd firmware && idf.py menuconfig   # "FIDO device": Wi-Fi networks, gateway URL, device token
+idf.py build flash
+```
+
+Run the gateway on the Mac and expose it once with Tailscale Funnel:
+
+```bash
+FIDO_DEVICE_TOKEN="$(security find-generic-password -a "$USER" -s fido-device-token -w)" \
+GEMINI_API_KEY="$(security find-generic-password -a "$USER" -s fido-gemini -w)" \
+FIDO_PROVIDER=gemini FIDO_VOICE_TTS=gemini uv run fido --gateway
+```
+
+Guides: [firmware/README.md](firmware/README.md) (build, settings) · [docs/gateway.md](docs/gateway.md)
+(token, Funnel) · [docs/hardware.md](docs/hardware.md) (board) · [avatar/README.md](avatar/README.md) (character).
 
 ## Configuration
 
-Environment variables only (`.env` is **not** auto-loaded). See [.env.example](.env.example).
-Defaults: provider `mock`, database `data/fido.db`, log `data/fido.log`
-(metadata only), timezone `America/New_York`. Unsupported settings are refused at
-startup with a clear error.
+Environment variables only; `.env` is never auto-loaded. Invalid settings are refused at startup.
+The full list is in [.env.example](.env.example).
 
-**Real model (M1, opt-in):** `FIDO_PROVIDER=gemini` with `GEMINI_API_KEY` in your environment.
-Setup, the key-in-Keychain recipe, and the free-tier privacy trade-off are in
-[docs/providers.md](docs/providers.md). The mock stays the default and all tests run offline.
+| Variable | Default | Meaning |
+|---|---|---|
+| `FIDO_PROVIDER` | `mock` | `mock` (offline) or `gemini` |
+| `FIDO_BUDGET_PER_REQUEST_USD` · `_DAILY_USD` · `_MONTHLY_USD` | 0.05 · 0.50 · 10 | App-side spend caps |
+| `FIDO_MAX_TOOL_ROUNDS` | 3 | Tool rounds per turn (0 disables tools) |
+| `FIDO_VOICE_TTS` | `say` | `say`, `gemini`, or `off` |
+| `FIDO_VOICE_MAX_SECONDS` · `FIDO_VOICE_MAX_TURNS` | 15 · 40 | Voice limits per clip and session |
+| `FIDO_GATEWAY_HOST` · `FIDO_GATEWAY_PORT` | 127.0.0.1 · 8787 | Gateway bind address |
+| `FIDO_INTEREST_LEARNING` | on | `off` stops learning interests |
 
-**Budget (M1):** every provider call is checked and a worst-case cost is *reserved* before
-the call. Defaults: $0.05 per request, $0.50 per day, $10 per month, 500 calls per day
-(`FIDO_BUDGET_*`). A billable provider without a verified entry in
-[config/pricing.json](config/pricing.json) is refused (fail closed). The mock is free but
-is still recorded, so `/usage` works offline. This is an app-side guard, not a billing cap.
+Secrets (`GEMINI_API_KEY`, `FIDO_DEVICE_TOKEN`) come from the macOS Keychain at launch and are never
+stored in files, logs, or the database.
 
-## Architecture in 30 seconds
+## Privacy and security
+
+- **Local first.** One SQLite file, created owner-only and git-ignored. FileVault is recommended.
+- **Explicit memory.** Conversation is never promoted to memory on its own; obvious secrets are refused.
+- **Real deletion.** `/forget` removes the memory and its history (`secure_delete`). It cannot reach
+  backups, exports, or anything already sent to an online provider.
+- **Voice.** Push-to-talk only; audio stays in memory and is never saved or logged.
+- **Online model.** With `FIDO_PROVIDER=gemini`, messages and memories in context go to Google. On the
+  free tier Google may use them to improve its products; the startup banner says so.
+- **Device link.** Every gateway request except health needs a 32+ character token, compared in
+  constant time. Traffic from the board is HTTPS via Funnel; the gateway itself listens only on loopback.
+- **Untrusted context.** Stored text is sent as escaped JSON inside an `untrusted` block, and tools are
+  read-only with validated arguments.
+
+## Project layout
 
 ```text
-terminal (cli.py) ──> FidoCore (core/agent.py) ──> TextProvider (providers/) [mock]
-                          │
-                          ├─ policy/rules.py        input + memory rules
-                          ├─ core/personality.py    events -> pure reducer -> new state
-                          ├─ core/prompting.py      trusted instructions vs untrusted context
-                          └─ memory/repository.py   SQLite: sessions, messages, memories,
-                                                    personality_state, events
+src/fido/
+  cli.py            terminal loop, /commands, --gateway
+  core/             agent loop, personality reducer, prompting, tools, interests
+  memory/           SQLite repository, relevance retrieval
+  policy/           input rules, budget gate
+  providers/        mock and Gemini adapters (text, transcription, speech)
+  voice/            microphone, playback, speakers
+  gateway/          device HTTP API
+config/             identity.json, pricing.json (verified prices)
+firmware/           ESP-IDF firmware for the board
+avatar/             avatar v1 prototype (HTML/SVG)
+docs/               design notes and decisions
+tests/              pytest suite (offline; network blocked except loopback)
 ```
 
-More detail: [docs/architecture.md](docs/architecture.md) ·
-decisions: [docs/decisions.md](docs/decisions.md) · next steps: [docs/roadmap.md](docs/roadmap.md).
+## Development
 
-## Avatar
+```bash
+uv run pytest          # tests run offline, each in its own temp directory
+uv run ruff check .    # lint
+uv run ruff format .   # format (line length 100)
+```
 
-FIDO's face on the device is an original character: a small cream robot-dog with one teal eye in a
-visor, ear-flaps, an antenna tail, and a chest status bar. Open [avatar/v1/index.html](avatar/v1/index.html)
-in a browser. It works offline and shows every `OperationalState` × `Expression` the Core can return,
-plus touch reactions (pat, pet, boop). Touch reactions are cosmetic and never change the Core's state.
-Details: [avatar/README.md](avatar/README.md) (decision D25).
+Conventions: English for code and docs, frozen Pydantic models at boundaries, integer micro-USD for
+money, and every design decision recorded in [docs/decisions.md](docs/decisions.md).
 
-## Data, privacy, and deletion
+## Documentation
 
-- Everything lives in one local SQLite file, created owner-only (`chmod 600`) and git-ignored.
-- Memories are stored **only** via `/remember`. Ordinary conversation is never promoted to memory.
-- Obvious secrets (passwords, API keys, card numbers) are refused as memories. This
-  is a best-effort heuristic, not a guarantee.
-- Each memory keeps its last 20 edits (`/history <id>`).
-- **Interests** are learned locally from words that recur in your messages across sessions (never
-  words with digits), decay over ~2 weeks, and can be listed, forgotten, or reset with `/interests`.
-  Turn off learning with `FIDO_INTEREST_LEARNING=off`.
-- `/forget` hard-deletes the memory **and its edit history** (`PRAGMA secure_delete`
-  overwrites the freed pages). It does **not** touch: conversation messages where you
-  typed the same text, exports, Time Machine or other backups, copies of the database
-  file, or anything already sent to an online provider (with `FIDO_PROVIDER=gemini`,
-  memories in context are sent to Google).
-- `/export` writes a plaintext JSON snapshot to `exports/` (git-ignored, created owner-only,
-  never overwrites). `/export full` adds conversation messages and the event log.
-- Up to 2000 conversation messages are kept (oldest pruned first); configurable.
-- Recommendation: keep FileVault (full-disk encryption) on.
+| Document | What it covers |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | Components, the agent loop, personality engine |
+| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D34) and open issues |
+| [docs/providers.md](docs/providers.md) | Gemini setup, pricing, function calling, audio |
+| [docs/gateway.md](docs/gateway.md) | Device API, token, Tailscale Funnel |
+| [docs/firmware.md](docs/firmware.md) | Firmware decisions, measurements, lessons |
+| [docs/hardware.md](docs/hardware.md) | The board, pinout, arrival tests |
+| [docs/roadmap.md](docs/roadmap.md) | Milestones and plans |
 
-## Limitations of v0.0.1
+## Roadmap
 
-- No real AI: the mock understands only a few keywords (greeting, "who are you",
-  "remember", "how are you").
-- Memory retrieval is "most recently updated, capped at 20", not relevance-ranked.
-- Working context is the current session only; cross-session continuity comes from memories.
-- Only two read-only tools (`local_time`, `read_fido_state`); no web access, voice, device gateway, or autonomy (by design).
-- Single process, single owner; no concurrent clients.
+| Milestone | Status |
+|---|---|
+| M0 Birth: offline CLI, memory, personality | Done |
+| M1 Reasoning: Gemini, budget, tool loop | Done |
+| M2 Memory evolution: retrieval, history, export, interests | In progress |
+| M3 Digital voice: push-to-talk, transcription, cloud TTS | In progress |
+| M4 Autonomy: opt-in scheduler, quiet hours | Planned |
+| M5 Device gateway: authenticated API, remote access | Started |
+| M6 Physical integration: face, battery, board voice | Started |
+| M7 Refinement | Planned |
+
+See [docs/roadmap.md](docs/roadmap.md) for the plan behind each step.
+
+## License
+
+No license has been chosen yet, so all rights are reserved by the author.

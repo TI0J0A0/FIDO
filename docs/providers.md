@@ -75,3 +75,19 @@ entry in `config/pricing.json`, otherwise calls are refused), `FIDO_GEMINI_THINK
 - Google's function-calling guides now document the Interactions API; this adapter stays on
   `generateContent` (D30).
 
+## Audio transcription (M3, verified live 2026-12-09)
+
+- Same model and endpoint: `gemini-3.5-flash-lite:generateContent` with a text prompt part plus
+  `inlineData {mimeType: "audio/wav", data: <base64>}`. The model page lists audio as an input; audio
+  input costs the same $0.30 per 1M tokens and is free on the free tier
+  (https://aistudio.google.com/docs/pricing and /docs/audio, retrieved 2026-12-09).
+- The audio docs say 32 tokens per second (1 minute = 1,920 tokens), a 20 MB request limit, and that
+  audio is downsampled to 16 kHz mono. FIDO records 16 kHz mono 16-bit WAV, at most 15 s (~480 KB).
+- Live: a 2.31 s pt-BR phrase generated with `say` → "Oi, Fido! Que horas são agora?" (exact),
+  121 input / 10 output tokens, shadow cost $0.000062.
+- The Google docs now show audio and TTS examples only for the Interactions API; this adapter stays on
+  `generateContent` (D30). Dedicated models exist (`gemini-3.5-transcribe`, $2.00 per 1M audio tokens)
+  but are not needed for short push-to-talk clips.
+- TTS options noted for later: `gemini-3.8-flash-lite-tts` ($6.00 per 1M audio output tokens through 2026,
+  $12.00 from 2027), 24 kHz mono 16-bit output, "Portuguese" listed without a regional variant.
+

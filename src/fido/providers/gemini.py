@@ -16,9 +16,13 @@ Design notes for study:
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import re
 import urllib.error
 import urllib.request
+import wave
 from collections.abc import Callable
 from typing import Any
 
@@ -27,8 +31,12 @@ from fido.core.contracts import (
     ProviderRequest,
     ProviderResponse,
     Role,
+    SpeechRequest,
+    SpeechResponse,
     ToolCall,
+    TranscriptionRequest,
     Usage,
+    transcription_prompt,
 )
 from fido.core.prompting import render_context
 
@@ -63,6 +71,30 @@ def urllib_transport(
         raise ProviderError(f"network error: {exc.reason}", code="network") from exc
 
 
+def wav_seconds(wav: bytes) -> float:
+    with wave.open(io.BytesIO(wav)) as w:
+        return w.getnframes() / float(w.getframerate() or 1)
+
+
+def ensure_wav(audio: bytes, mime: str) -> bytes:
+    """Return a WAV container. Raw L16/PCM (e.g. "audio/L16;rate=24000") gets a header."""
+    if audio[:4] == b"RIFF":
+        try:
+            wav_seconds(audio)
+        except (wave.Error, EOFError) as exc:
+            raise ProviderError("TTS returned a broken WAV", code="bad_response") from exc
+        return audio
+    match = re.search(r"rate=(\d+)", mime)
+    rate = int(match.group(1)) if match else 24_000
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(audio[: len(audio) // 2 * 2])
+    return buf.getvalue()
+
+
 class GeminiProvider:
     name = "gemini"
     billable = True  # free tier still computes a shadow cost at paid rates (D23)
@@ -74,6 +106,8 @@ class GeminiProvider:
         model: str,
         thinking_level: str = "MINIMAL",
         temperature: float = 0.7,
+        speech_model: str = "gemini-3.8-flash-tts",
+        speech_voice: str = "Achird",
         transport: Transport | None = None,
     ) -> None:
         if not api_key.strip():
@@ -82,6 +116,8 @@ class GeminiProvider:
         self.model = model
         self.thinking_level = thinking_level
         self.temperature = temperature
+        self.speech_model = speech_model
+        self.speech_voice = speech_voice
         self._transport = transport or urllib_transport
 
     def __repr__(self) -> str:
@@ -166,9 +202,89 @@ class GeminiProvider:
         status, raw = self._transport(url, headers, body, request.timeout_seconds)
         return self.parse(status, raw)
 
+    # ------------------------------------------------------------------ transcription
+
+    def build_transcription_body(self, request: TranscriptionRequest) -> dict[str, Any]:
+        language = "Brazilian Portuguese" if request.language_hint == "pt-BR" else "English"
+        generation: dict[str, Any] = {
+            "maxOutputTokens": request.max_output_tokens,
+            "temperature": 0,
+        }
+        if self.thinking_level:
+            generation["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
+        return {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": transcription_prompt(language)},
+                        {
+                            "inlineData": {
+                                "mimeType": "audio/wav",
+                                "data": base64.b64encode(request.clip.wav).decode("ascii"),
+                            }
+                        },
+                    ],
+                }
+            ],
+            "generationConfig": generation,
+        }
+
+    def transcribe(self, request: TranscriptionRequest) -> ProviderResponse:
+        url = f"{API_ROOT}/{self.model}:generateContent"
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self._api_key}
+        body = json.dumps(self.build_transcription_body(request)).encode("utf-8")
+        status, raw = self._transport(url, headers, body, request.timeout_seconds)
+        return self.parse(status, raw)
+
+    # ------------------------------------------------------------------ speech (TTS)
+
+    def build_speech_body(self, request: SpeechRequest) -> dict[str, Any]:
+        # Verified live 2026-12-09: generateContent with responseModalities AUDIO returns one
+        # inlineData part, mimeType "audio/wav" (RIFF, 24 kHz mono 16-bit).
+        return {
+            "contents": [{"role": "user", "parts": [{"text": request.text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.speech_voice}}
+                },
+            },
+        }
+
+    def synthesize(self, request: SpeechRequest) -> SpeechResponse:
+        url = f"{API_ROOT}/{self.speech_model}:generateContent"
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self._api_key}
+        body = json.dumps(self.build_speech_body(request)).encode("utf-8")
+        status, raw = self._transport(url, headers, body, request.timeout_seconds)
+        data = self._json_or_error(status, raw)
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        inline = next(
+            (p["inlineData"] for p in parts if isinstance(p.get("inlineData"), dict)), None
+        )
+        if inline is None:
+            raise ProviderError("no audio in TTS response", code="bad_response")
+        try:
+            audio = base64.b64decode(inline.get("data", ""), validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ProviderError("TTS audio is not valid base64", code="bad_response") from exc
+        wav = ensure_wav(audio, str(inline.get("mimeType", "")))
+        meta = data.get("usageMetadata") or {}
+        prompt, output = meta.get("promptTokenCount"), meta.get("candidatesTokenCount")
+        return SpeechResponse(
+            wav=wav,
+            seconds=wav_seconds(wav),
+            provider_name=self.name,
+            usage=Usage(
+                input_tokens=None if prompt is None else int(prompt),
+                output_tokens=None if output is None else int(output),
+            ),
+        )
+
     # ------------------------------------------------------------------ response
 
-    def parse(self, status: int, raw: bytes) -> ProviderResponse:
+    def _json_or_error(self, status: int, raw: bytes) -> dict[str, Any]:
         try:
             data = json.loads(raw.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -177,12 +293,15 @@ class GeminiProvider:
             ) from exc
         if not isinstance(data, dict):
             raise ProviderError(f"HTTP {status}: unexpected JSON", code="bad_response")
-
         if status != 200:
             code = _STATUS_CODES.get(status, "unavailable" if status >= 500 else "http_error")
             error = data.get("error")
             detail = error.get("message", "") if isinstance(error, dict) else ""
             raise ProviderError(f"HTTP {status}: {str(detail)[:200]}", code=code)
+        return data
+
+    def parse(self, status: int, raw: bytes) -> ProviderResponse:
+        data = self._json_or_error(status, raw)
 
         feedback = data.get("promptFeedback") or {}
         if feedback.get("blockReason"):

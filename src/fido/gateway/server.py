@@ -1,0 +1,278 @@
+"""Device gateway: a small authenticated HTTP API for the board (docs/gateway.md).
+
+Design notes for study:
+- Off by default. `fido --gateway` starts it on loopback; the board reaches it over the
+  internet through Tailscale Funnel, which terminates TLS on this Mac (D34). Setting
+  `FIDO_GATEWAY_HOST=0.0.0.0` instead exposes plain HTTP on the LAN.
+- Every request except /v1/health needs `Authorization: Bearer <device token>`. The token
+  lives in the macOS Keychain (`fido-device-token`) and in the board's git-ignored sdkconfig.
+  It is compared with hmac.compare_digest (constant time).
+- The server itself speaks plain HTTP; HTTPS comes from Funnel. On the LAN alternative the
+  token and audio are readable by anyone on that network.
+- One request at a time (HTTPServer, not threaded): FidoCore and SQLite are used from a
+  single thread, and a voice turn is slow anyway.
+- The board is a body, not a brain: it sends audio and measured facts; the Core decides the
+  reply, the expression, and the operational state.
+
+Endpoints:
+  GET  /v1/health  -> {"ok": true}
+  POST /v1/voice   body: WAV (16 kHz mono 16-bit, <= FIDO_VOICE_MAX_SECONDS)
+                   200 -> WAV reply audio; headers X-Fido-Expression, X-Fido-State,
+                          X-Fido-Transcript and X-Fido-Reply (percent-encoded UTF-8)
+                   4xx/5xx -> JSON {"error": code, "message": ...}
+  POST /v1/events  body: one device event JSON (the firmware's FIDO_EVT object)
+  GET  /v1/visual  -> {"operational_state", "expression"}
+"""
+
+from __future__ import annotations
+
+import array
+import hmac
+import io
+import json
+import wave
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any
+from urllib.parse import quote
+
+from pydantic import ValidationError
+
+from fido.core.agent import FidoCore
+from fido.core.contracts import AudioClip, Language
+from fido.core.events import EventSource, EventType, new_event
+from fido.core.personality import InvalidEventError
+from fido.observability import log_event
+from fido.voice.speech import say_to_wav, speakable
+
+MAX_BODY_BYTES = 1_000_000
+DEVICE_EVENTS = {
+    EventType.DEVICE_BATTERY_UPDATED.value,
+    EventType.DEVICE_CHARGING_STARTED.value,
+    EventType.DEVICE_CHARGING_STOPPED.value,
+}
+
+
+class Reply:
+    def __init__(
+        self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None
+    ):
+        self.status, self.body, self.content_type = status, body, content_type
+        self.headers = headers or {}
+
+
+def json_reply(status: int, data: dict[str, Any]) -> Reply:
+    return Reply(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json")
+
+
+def error(status: int, code: str, message: str = "") -> Reply:
+    return json_reply(status, {"error": code, "message": message})
+
+
+DEVICE_RATE = 16_000  # the board runs mic and speaker together at 16 kHz (shared I2S bus)
+
+
+def to_device_wav(wav: bytes, rate: int = DEVICE_RATE) -> bytes:
+    """Convert any 16-bit WAV to mono at `rate` (linear interpolation), so the board can play
+    it without resampling. Pure stdlib: replies are a few seconds long."""
+    with wave.open(io.BytesIO(wav)) as w:
+        src_rate, channels, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
+        frames = w.readframes(w.getnframes())
+    if width != 2:
+        raise ValueError("expected 16-bit audio")
+    samples = array.array("h", frames[: len(frames) // 2 * 2])
+    if channels > 1:  # keep the first channel
+        samples = samples[::channels]
+    if src_rate != rate and len(samples) > 1:
+        n_out = max(1, len(samples) * rate // src_rate)
+        step = (len(samples) - 1) / max(1, n_out - 1)
+        out = array.array("h", bytes(2 * n_out))
+        for i in range(n_out):
+            pos = i * step
+            j = int(pos)
+            frac = pos - j
+            nxt = samples[j + 1] if j + 1 < len(samples) else samples[j]
+            out[i] = int(samples[j] + (nxt - samples[j]) * frac)
+        samples = out
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(samples.tobytes())
+    return buf.getvalue()
+
+
+def clip_from_wav(data: bytes) -> AudioClip:
+    with wave.open(io.BytesIO(data)) as w:
+        if w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise ValueError("expected mono 16-bit WAV")
+        seconds = w.getnframes() / float(w.getframerate())
+        rate = w.getframerate()
+    return AudioClip(wav=data, seconds=seconds, sample_rate=rate)
+
+
+class Gateway:
+    """Request handling without sockets, so it is easy to test."""
+
+    def __init__(
+        self,
+        core: FidoCore,
+        token: str,
+        local_tts: Callable[[str, Language], bytes | None] = say_to_wav,
+    ) -> None:
+        if len(token) < 32:
+            raise ValueError("device token must be at least 32 characters")
+        self.core = core
+        self._token = token.encode("utf-8")
+        self._local_tts = local_tts
+
+    def authorized(self, header: str | None) -> bool:
+        if not header or not header.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(header[7:].strip().encode("utf-8"), self._token)
+
+    def handle(self, method: str, path: str, auth: str | None, body: bytes) -> Reply:
+        if method == "GET" and path == "/v1/health":
+            return json_reply(200, {"ok": True})
+        if not self.authorized(auth):
+            log_event("gateway.unauthorized", path=path)
+            return error(401, "unauthorized")
+        if method == "POST" and path == "/v1/voice":
+            return self.voice(body)
+        if method == "POST" and path == "/v1/events":
+            return self.event(body)
+        if method == "GET" and path == "/v1/visual":
+            v = self.core.snapshot().visual
+            return json_reply(
+                200,
+                {"operational_state": v.operational_state.value, "expression": v.expression.value},
+            )
+        return error(404, "not_found")
+
+    # ------------------------------------------------------------------ voice
+
+    def voice(self, body: bytes) -> Reply:
+        try:
+            clip = clip_from_wav(body)
+        except (wave.Error, EOFError, ValueError, ValidationError) as exc:
+            return error(400, "bad_audio", str(exc)[:200])
+        transcript = self.core.transcribe(clip)
+        if not transcript.ok:
+            status = (
+                429
+                if (transcript.error_code or "").startswith(("budget", "voice_session"))
+                else 422
+            )
+            return error(
+                status, transcript.error_code or "transcription_failed", transcript.message
+            )
+        result = self.core.handle_user_input(transcript.text)
+        audio = self.speech(result.reply, result.language)
+        if audio is None:
+            return error(502, "tts_failed", "reply was produced but could not be spoken")
+        try:
+            audio = to_device_wav(audio)
+        except (wave.Error, EOFError, ValueError):
+            return error(502, "tts_failed", "reply audio could not be converted")
+        headers = {
+            "X-Fido-Expression": str(result.expression),
+            "X-Fido-State": str(result.operational_state),
+            "X-Fido-Ok": "1" if result.ok else "0",
+            "X-Fido-Transcript": quote(transcript.text[:300]),
+            "X-Fido-Reply": quote(result.reply[:300]),
+        }
+        log_event(
+            "gateway.voice", ok=result.ok, seconds=round(clip.seconds, 1), audio_bytes=len(audio)
+        )
+        return Reply(200, audio, "audio/wav", headers)
+
+    def speech(self, text: str, language: Language) -> bytes | None:
+        text = speakable(text)
+        if not text:
+            return None
+        if self.core.config.voice_tts == "gemini":
+            result = self.core.synthesize(text, language)
+            if result.ok and result.audio is not None:
+                return result.audio.wav
+            log_event("gateway.tts_fallback", error=result.error_code)
+        return self._local_tts(text, language)
+
+    # ------------------------------------------------------------------ events
+
+    def event(self, body: bytes) -> Reply:
+        try:
+            data = json.loads(body.decode("utf-8"))
+            etype = str(data["type"])
+            payload = data.get("payload") or {}
+            if not isinstance(payload, dict):
+                raise ValueError("payload must be an object")
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError) as exc:
+            return error(400, "bad_event", str(exc)[:200])
+        if etype not in DEVICE_EVENTS:
+            # e.g. device.touched: accepted (the board may send it) but not part of the Core yet.
+            return json_reply(
+                202, {"accepted": False, "reason": "event type not handled by the Core"}
+            )
+        try:
+            event = new_event(EventType(etype), EventSource.DEVICE, self.core.clock.now(), payload)
+            outcome = self.core.submit_event(event)
+        except (InvalidEventError, ValidationError, ValueError) as exc:
+            return error(400, "bad_event", str(exc)[:200])
+        v = self.core.snapshot().visual
+        return json_reply(
+            200,
+            {
+                "applied": outcome.applied,
+                "operational_state": v.operational_state.value,
+                "expression": v.expression.value,
+            },
+        )
+
+
+def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "FIDO-gateway/1"
+
+        def _respond(self, reply: Reply) -> None:
+            self.send_response(reply.status)
+            self.send_header("Content-Type", reply.content_type)
+            self.send_header("Content-Length", str(len(reply.body)))
+            for k, v in reply.headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(reply.body)
+
+        def _dispatch(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > MAX_BODY_BYTES:
+                self._respond(error(413, "too_large", f"max {MAX_BODY_BYTES} bytes"))
+                return
+            body = self.rfile.read(length) if length else b""
+            path = self.path.split("?", 1)[0]
+            try:
+                reply = gateway.handle(method, path, self.headers.get("Authorization"), body)
+            except Exception as exc:  # never crash the gateway on one bad request
+                log_event("gateway.error", error_type=type(exc).__name__)
+                reply = error(500, "internal_error")
+            self._respond(reply)
+
+        def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            # Access log without headers (the token must never be printed).
+            print(f"[gateway] {self.address_string()} {format % args}")
+
+    return Handler
+
+
+def serve(gateway: Gateway, host: str, port: int) -> None:
+    httpd = HTTPServer((host, port), make_handler(gateway))
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()

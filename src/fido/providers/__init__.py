@@ -39,7 +39,11 @@ def build_provider(config: FidoConfig, env: Mapping[str, str] | None = None) -> 
                 "See docs/providers.md (store it in the macOS Keychain, never in the repo)."
             )
         return GeminiProvider(
-            api_key=key, model=config.gemini_model, thinking_level=config.gemini_thinking_level
+            api_key=key,
+            model=config.gemini_model,
+            thinking_level=config.gemini_thinking_level,
+            speech_model=config.gemini_tts_model,
+            speech_voice=config.gemini_tts_voice,
         )
     raise ProviderSetupError(
         f"unsupported provider {config.provider!r}; supported: {', '.join(SUPPORTED_PROVIDERS)}"

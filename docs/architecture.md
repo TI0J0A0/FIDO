@@ -1,14 +1,16 @@
-# FIDO Core architecture (v0.0.1)
+# FIDO architecture
 
 ```mermaid
 flowchart TD
     User[Owner] <--> CLI[cli.py: CommandLoop]
+    Board[ESP32-S3 board] -- "HTTPS via Tailscale Funnel" --> GW[gateway/server.py: Gateway]
+    GW -- "voice turns, device events" --> Core
     CLI -- "/commands (owner actions)" --> Core
-    CLI -- "plain text" --> Core[core/agent.py: FidoCore]
+    CLI -- "plain text, /talk" --> Core[core/agent.py: FidoCore]
     Core --> Policy[policy/rules.py]
     Core --> Engine[core/personality.py: PersonalityEngine]
     Core --> Prompt[core/prompting.py]
-    Core --> Provider[providers/: TextProvider, mock]
+    Core --> Provider[providers/: mock, Gemini text, STT, TTS]
     Engine --> Repo[(memory/repository.py: SQLite)]
     Core --> Repo
     Sim[/simulate commands/] -- "typed Event, source=simulation" --> Engine
@@ -20,8 +22,9 @@ flowchart TD
 storage through the `StateStore` Protocol, and the orchestrator talks to models
 through the `TextProvider` Protocol, so either can be swapped with a test double.
 The Gemini adapter (M1) uses only stdlib HTTPS and lives in `providers/gemini.py`; API keys are read
-in `providers/__init__.py` and never enter `FidoConfig`, logs, or the database. FastAPI (M5) and
-audio libraries (M3) will also live at the edges.
+in `providers/__init__.py` and never enter `FidoConfig`, logs, or the database. Audio
+(`voice/`, optional `sounddevice`) and the device gateway (`gateway/`, stdlib `http.server`) also
+live at the edges and call the Core through its public methods.
 
 ## The agent loop: one turn
 
@@ -89,3 +92,18 @@ Event ──► recover(state, now) ──► apply_effect(state, event) ──�
 | `interests` | (0004) Topic weights with lazy decay, origin counts, provenance |
 | `memory_revisions` | (0003) Last 20 edits per memory; cascades on `/forget` |
 | `usage_records` | (0002) One row per provider call: reserved → completed/failed, tokens, cost in integer µUSD, pricing ref |
+
+## Voice and the device link
+
+Voice reuses the text turn instead of building a second pipeline:
+
+1. **Capture** a push-to-talk clip (the Mac's mic in `/talk`, or a WAV uploaded by the board).
+2. **Transcribe** with `FidoCore.transcribe`: voice limits, then the budget gate (audio is priced at
+   32 tokens/s), then the provider. The transcript is treated like typed text.
+3. **Turn**: `handle_user_input` runs the normal agent loop above.
+4. **Speak** with `FidoCore.synthesize` (Gemini TTS, budgeted) or macOS `say`. The gateway converts the
+   reply to 16 kHz mono WAV for the board and adds the expression and state as headers.
+
+Audio never touches the database or the log. The gateway is single-threaded because FidoCore and
+SQLite live on one thread; it authenticates every request except health with the device token.
+See [gateway.md](gateway.md) and decisions D32-D34.

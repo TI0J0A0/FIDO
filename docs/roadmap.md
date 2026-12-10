@@ -5,10 +5,10 @@
 | **M0: Birth** | Offline CLI, identity, mock model, SQLite, event-driven personality | **Done (v0.0.1)** |
 | M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | **Done** (budget, Gemini adapter, tool loop) |
 | M2: Memory evolution | Relevance retrieval, review/edit/export, interests, suggestions | **In progress** (retrieval, history, export, interests done) |
-| M3: Digital voice | Mic/speaker on the Mac, cancellation, session limits | Planned |
+| M3: Digital voice | Mic/speaker on the Mac, cancellation, session limits | **In progress** (`/talk`, Gemini TTS, board voice done) |
 | M4: Autonomy | Opt-in scheduler, quiet hours, rate limits | Planned |
-| M5: Device gateway | Authenticated API and device event simulator (incl. `device.touched {region, gesture}` from the avatar, D25) | Planned |
-| M6: Physical integration | ESP32-S3, display, audio, power; port the avatar's pose table to LVGL 9 | Planned |
+| M5: Device gateway | Authenticated API and device event simulator (incl. `device.touched {region, gesture}` from the avatar, D25) | **Started** (`fido --gateway`, voice over Tailscale Funnel, [gateway.md](gateway.md)) |
+| M6: Physical integration | ESP32-S3, display, audio, power; port the avatar's pose table to LVGL 9 | **Started** (slice 1 face + battery, slice 2 Wi-Fi voice, [firmware.md](firmware.md)) |
 | M7: Refinement | Tuning, measurements, regression suite | Planned |
 
 ## M1 plan
@@ -30,3 +30,16 @@
 2. **Done (2026-12-09):** memory edit history (`/history`) and `/export [full]` (owner-only JSON in `exports/`).
 3. **Done (2026-12-09):** interests with weight, recency, provenance, and decay; `/interests`, forget, and reset.
 4. Model-suggested memories, always pending owner approval. This needs M1's tool calling, so finish M1 step 3 first.
+
+## M3 plan
+
+1. **Done (2026-12-09): push-to-talk on the Mac** (`/talk`). The mic records into memory until Enter (max
+   15 s), `gemini-3.5-flash-lite` transcribes it through the budget gate, the transcript becomes a normal
+   turn, and macOS `say` speaks the reply (offline). Ctrl-C cancels recording or speech. At most 40
+   voice turns per session. Audio is never stored (D32).
+2. **Done (2026-12-09): optional cloud voice.** `FIDO_VOICE_TTS=gemini` speaks with
+   `gemini-3.8-flash-tts` (voice Achird) behind the budget gate; `say` is the fallback (D33).
+3. Voice activity detection (stop on silence) and a higher input gain for the board's mics (hardware.md).
+4. **Done (2026-12-09): device audio.** Hold the board's button to talk; the gateway runs the same
+   pipeline and the board plays the reply (D33, D34).
+

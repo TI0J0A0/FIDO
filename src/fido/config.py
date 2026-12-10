@@ -45,6 +45,11 @@ class FidoConfig(BaseModel):
     )
     gemini_thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", ""] = "MINIMAL"
     gemini_tier: Literal["free", "paid"] = "free"
+    # Text-to-speech (voice_tts == "gemini"). Owner-chosen sample on 2026-12-09: Flash TTS, Achird.
+    gemini_tts_model: str = Field(
+        default="gemini-3.8-flash-tts", pattern=r"^[a-z0-9][a-z0-9.\-]{2,63}$"
+    )
+    gemini_tts_voice: str = Field(default="Achird", pattern=r"^[A-Za-z][A-Za-z0-9_\-]{1,40}$")
     db_path: Path = Path("data/fido.db")
     log_path: Path | None = Path("data/fido.log")
     identity_path: Path = Field(default_factory=default_identity_path)
@@ -57,6 +62,13 @@ class FidoConfig(BaseModel):
     max_output_tokens: int = Field(default=1024, gt=0, le=32_000)
     # Tool rounds per turn (each is a separately budgeted provider call). 0 disables tools.
     max_tool_rounds: int = Field(default=3, ge=0, le=5)
+    # Voice (M3): push-to-talk limits. Audio is never stored.
+    voice_max_seconds: int = Field(default=15, ge=1, le=60)
+    voice_max_turns_per_session: int = Field(default=40, ge=1, le=500)
+    voice_tts: Literal["gemini", "say", "off"] = "say"
+    # Device gateway (M5). Loopback by default: the board needs FIDO_GATEWAY_HOST=0.0.0.0.
+    gateway_host: str = Field(default="127.0.0.1", pattern=r"^[0-9a-fA-F.:]{2,45}$")
+    gateway_port: int = Field(default=8787, ge=1024, le=65535)
     # Budget (application-side guard; also set limits in the provider console).
     pricing_path: Path = Field(default_factory=default_pricing_path)
     export_dir: Path = Path("exports")
@@ -99,8 +111,15 @@ _ENV_MAP = {
     "FIDO_GEMINI_MODEL": "gemini_model",
     "FIDO_GEMINI_THINKING_LEVEL": "gemini_thinking_level",
     "FIDO_GEMINI_TIER": "gemini_tier",
+    "FIDO_GEMINI_TTS_MODEL": "gemini_tts_model",
+    "FIDO_GEMINI_TTS_VOICE": "gemini_tts_voice",
     "FIDO_MAX_OUTPUT_TOKENS": "max_output_tokens",
     "FIDO_MAX_TOOL_ROUNDS": "max_tool_rounds",
+    "FIDO_VOICE_MAX_SECONDS": "voice_max_seconds",
+    "FIDO_VOICE_MAX_TURNS": "voice_max_turns_per_session",
+    "FIDO_VOICE_TTS": "voice_tts",
+    "FIDO_GATEWAY_HOST": "gateway_host",
+    "FIDO_GATEWAY_PORT": "gateway_port",
     "FIDO_PRICING_PATH": "pricing_path",
     "FIDO_EXPORT_DIR": "export_dir",
     "FIDO_INTEREST_LEARNING": "interest_learning",

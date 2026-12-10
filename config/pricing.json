@@ -6,11 +6,20 @@
     {
       "provider": "gemini",
       "model": "gemini-3.5-flash-lite",
-      "input_usd_per_mtok": 0.30,
-      "output_usd_per_mtok": 2.50,
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 2.5,
       "source_url": "https://aistudio.google.com/docs/pricing",
       "retrieved_at": "2026-12-09",
       "notes": "Standard paid tier, text input. Output price includes thinking tokens (per the pricing page)."
+    },
+    {
+      "provider": "gemini",
+      "model": "gemini-3.8-flash-tts",
+      "input_usd_per_mtok": 1.0,
+      "output_usd_per_mtok": 18.0,
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "retrieved_at": "2026-12-09",
+      "notes": "Text-to-speech, standard paid tier. Published: text input $0.50 through 2026 / $1.00 from 2027; audio output $9.00 through 2026 / $18.00 from 2027 (25 audio tokens per second). The 2027 rates are used now so the guard never under-counts."
     }
   ]
 }

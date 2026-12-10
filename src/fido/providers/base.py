@@ -10,9 +10,15 @@ their own module so the domain stays vendor-neutral.
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
-from fido.core.contracts import ProviderRequest, ProviderResponse
+from fido.core.contracts import (
+    ProviderRequest,
+    ProviderResponse,
+    SpeechRequest,
+    SpeechResponse,
+    TranscriptionRequest,
+)
 
 
 class TextProvider(Protocol):
@@ -23,3 +29,19 @@ class TextProvider(Protocol):
     billable: bool
 
     def generate(self, request: ProviderRequest) -> ProviderResponse: ...
+
+
+@runtime_checkable
+class Transcriber(Protocol):
+    """Optional capability: speech-to-text. Same model, pricing, and budget as generate()."""
+
+    def transcribe(self, request: TranscriptionRequest) -> ProviderResponse: ...
+
+
+@runtime_checkable
+class Synthesizer(Protocol):
+    """Optional capability: text-to-speech with its own priced model."""
+
+    speech_model: str
+
+    def synthesize(self, request: SpeechRequest) -> SpeechResponse: ...
