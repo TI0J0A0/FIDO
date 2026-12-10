@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, model_validator
 
+from fido.core.character import Character
 from fido.core.contracts import Frozen, Language
 from fido.core.personality import PersonalityValues
 
@@ -41,6 +42,7 @@ class Identity(Frozen):
     traits: tuple[str, ...] = Field(min_length=1)
     principles: tuple[str, ...] = Field(min_length=1)
     baseline: PersonalityValues
+    character: Character | None = None  # D35; absent = traits-only (older identity files)
 
 
 def load_identity(path: Path) -> Identity:

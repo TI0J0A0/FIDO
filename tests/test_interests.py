@@ -183,5 +183,5 @@ def test_export_includes_interests_and_prompt_mentions_them(core: FidoCore) -> N
     core.simulate_discovery("tides")
     path, counts = core.export()
     assert counts["interests"] == 1 and '"topic": "tide"' in path.read_text("utf-8")
-    assert PROMPT_VERSION == "system-prompt/2"
+    assert PROMPT_VERSION == "system-prompt/3"
     assert "context.interests" in core._system_instructions

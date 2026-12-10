@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 
 from fido.config import FidoConfig
+from fido.core.character import Tone, speaking_style, tone_for
 from fido.core.clock import Clock, SystemClock
 from fido.core.contracts import (
     NO_SPEECH,
@@ -68,11 +69,12 @@ from fido.core.personality import (
     CoreState,
     PersonalityEngine,
     PersonalityRules,
+    PersonalityValues,
     ProcessOutcome,
     VisualState,
     derive_visual_state,
 )
-from fido.core.prompting import build_system_instructions, render_context
+from fido.core.prompting import build_system_instructions, render_context, with_tone
 from fido.core.tools import ToolContext, ToolRegistry, default_registry
 from fido.memory.export import ExportScope, export_header, write_export
 from fido.memory.repository import (
@@ -361,10 +363,11 @@ class FidoCore:
         if not text:
             return SpeechResult(ok=False, error_code="tts_empty")
         model = self.provider.speech_model
+        style = self._speaking_style(language)
         # ~13 spoken characters per second, 25 audio tokens per second; reserve 50% extra.
         est_seconds = len(text) / 13
         output_tokens = math.ceil(est_seconds * TTS_TOKENS_PER_SECOND * 1.5) + 50
-        input_tokens = len(text) // 2 + 20
+        input_tokens = (len(text) + len(style or "")) // 2 + 20
         try:
             decision, usage_id = self._reserve_tokens(
                 request_id, input_tokens, output_tokens, now, model=model
@@ -377,7 +380,7 @@ class FidoCore:
             )
         try:
             audio = self.provider.synthesize(
-                SpeechRequest(request_id=request_id, text=text, language=language)
+                SpeechRequest(request_id=request_id, text=text, language=language, style=style)
             )
             if not isinstance(audio, SpeechResponse):
                 raise InvalidProviderOutput("synthesize() must return a SpeechResponse")
@@ -403,6 +406,26 @@ class FidoCore:
             "tts.done", request_id=request_id, seconds=round(audio.seconds, 1), cost_micro_usd=cost
         )
         return SpeechResult(ok=True, audio=audio)
+
+    def _tone(self, values: PersonalityValues, operational_state: OperationalState) -> Tone | None:
+        if self.identity.character is None:
+            return None
+        return tone_for(self.identity.character, values, operational_state)
+
+    def current_tone(self) -> Tone | None:
+        """Tone FIDO would use right now (for /state and the voice)."""
+        state = self.engine.preview()
+        visual = derive_visual_state(state, self.engine.rules)
+        return self._tone(state.values, visual.operational_state)
+
+    def _speaking_style(self, language: Language) -> str | None:
+        if not self.config.voice_style:
+            return None
+        try:
+            tone = self.current_tone()
+        except StorageError:
+            return None
+        return speaking_style(tone.label, language) if tone else None
 
     def handle_user_input(self, raw_text: str) -> TurnResult:
         request_id = uuid4().hex
@@ -433,7 +456,9 @@ class FidoCore:
         # 4. assemble request (instructions and untrusted context stay separate)
         request = ProviderRequest(
             request_id=request_id,
-            system_instructions=self._system_instructions,
+            system_instructions=with_tone(
+                self._system_instructions, self._tone(state.values, visual.operational_state)
+            ),
             context=ContextBundle(
                 assistant_name=self.identity.name,
                 language=language,

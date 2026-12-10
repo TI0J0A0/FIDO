@@ -296,10 +296,17 @@ class CommandLoop:
             f"  visual       : {s.visual.operational_state} / {s.visual.expression}\n"
             f"  simulated    : mood {v.mood:.1f} | energy {v.energy:.1f} | "
             f"curiosity {v.curiosity:.1f} | familiarity {v.familiarity:.1f}\n"
+            f"{self._tone_line()}"
             f"  telemetry    : {_fmt_battery(s.state)}\n"
             f"  resting      : {s.state.resting}\n"
             "  (simulated values are rule-driven numbers, not feelings)"
         )
+
+    def _tone_line(self) -> str:
+        tone = self.core.current_tone()
+        if tone is None:
+            return ""
+        return f"  tone         : {tone.label} | relationship {tone.stage}\n"
 
     def _remember(self, arg: str) -> None:
         match = _REMEMBER.match(arg)

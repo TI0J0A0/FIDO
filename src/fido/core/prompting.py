@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import json
 
+from fido.core.character import Tone
 from fido.core.contracts import ContextBundle
 from fido.core.identity import Identity
 
-PROMPT_VERSION = "system-prompt/2"
+PROMPT_VERSION = "system-prompt/3"
 
 
 def build_system_instructions(identity: Identity) -> str:
@@ -24,6 +25,7 @@ def build_system_instructions(identity: Identity) -> str:
         f"{identity.identity_version}, prompt {PROMPT_VERSION}).",
         f"Nature: {identity.nature}",
         "Traits: " + ", ".join(identity.traits) + ".",
+        *_character_lines(identity),
         "Principles:",
         *(f"- {p}" for p in identity.principles),
         "Context rules:",
@@ -36,6 +38,30 @@ def build_system_instructions(identity: Identity) -> str:
         "- Reply in the language given by context.language unless asked otherwise.",
     ]
     return "\n".join(lines)
+
+
+def _character_lines(identity: Identity) -> list[str]:
+    c = identity.character
+    if c is None:
+        return []
+    lines = [f"Persona: {c.persona}", "How you talk:", *(f"- {s}" for s in c.speech)]
+    lines += ["Humor and tact:", *(f"- {h}" for h in c.humor)]
+    if c.dog_side:
+        lines += ["Your robot-dog side (subtle):", *(f"- {d}" for d in c.dog_side)]
+    if c.likes:
+        lines.append("Things you enjoy: " + ", ".join(c.likes) + ".")
+    return lines
+
+
+def with_tone(system_instructions: str, tone: Tone | None) -> str:
+    """Append this turn's tone. It is computed by FIDO Core from its own simulated state
+    (trusted numbers), so it belongs with the instructions, not in the untrusted context."""
+    if tone is None:
+        return system_instructions
+    return "\n".join(
+        [system_instructions, "Tone for this turn (from FIDO Core's simulated state):"]
+        + [f"- {g}" for g in tone.guidance]
+    )
 
 
 def render_context(bundle: ContextBundle) -> str:

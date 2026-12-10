@@ -66,7 +66,10 @@ class FidoConfig(BaseModel):
     voice_max_seconds: int = Field(default=15, ge=1, le=60)
     voice_max_turns_per_session: int = Field(default=40, ge=1, le=500)
     voice_tts: Literal["gemini", "say", "off"] = "say"
-    # Device gateway (M5). Loopback by default: the board needs FIDO_GATEWAY_HOST=0.0.0.0.
+    # Mood-based speaking style for cloud TTS (D35). Off until verified that the voice model
+    # follows the style prefix instead of reading it aloud (docs/providers.md).
+    voice_style: bool = False
+    # Device gateway (M5). Loopback by default; the board reaches it via Tailscale Funnel (D34).
     gateway_host: str = Field(default="127.0.0.1", pattern=r"^[0-9a-fA-F.:]{2,45}$")
     gateway_port: int = Field(default=8787, ge=1024, le=65535)
     # Budget (application-side guard; also set limits in the provider console).
@@ -118,6 +121,7 @@ _ENV_MAP = {
     "FIDO_VOICE_MAX_SECONDS": "voice_max_seconds",
     "FIDO_VOICE_MAX_TURNS": "voice_max_turns_per_session",
     "FIDO_VOICE_TTS": "voice_tts",
+    "FIDO_VOICE_STYLE": "voice_style",
     "FIDO_GATEWAY_HOST": "gateway_host",
     "FIDO_GATEWAY_PORT": "gateway_port",
     "FIDO_PRICING_PATH": "pricing_path",

@@ -107,3 +107,16 @@ Voice reuses the text turn instead of building a second pipeline:
 Audio never touches the database or the log. The gateway is single-threaded because FidoCore and
 SQLite live on one thread; it authenticates every request except health with the device token.
 See [gateway.md](gateway.md) and decisions D32-D34.
+
+## Character and tone
+
+`core/character.py` (D35) keeps FIDO's voice consistent across providers:
+
+- The static **character** (persona, speech, humor-and-tact rules, robot-dog side, likes) is part of
+  the system instructions, loaded from `config/identity.json`.
+- Every turn, `tone_for(character, values, operational_state)` turns simulated mood, energy, and
+  familiarity into a tone label (`tired`, `low`, `upbeat`, `relaxed`) and a relationship stage
+  (`new`, `friend`, `close`). `with_tone` appends them to the instructions. Both come from numbers the
+  Core computes, never from conversation text, so they are trusted.
+- Accuracy and tact rules sit above tone: a tired FIDO is shorter, never wrong; nobody jokes about grief.
+

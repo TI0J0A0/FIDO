@@ -91,3 +91,15 @@ entry in `config/pricing.json`, otherwise calls are refused), `FIDO_GEMINI_THINK
 - TTS options noted for later: `gemini-3.8-flash-lite-tts` ($6.00 per 1M audio output tokens through 2026,
   $12.00 from 2027), 24 kHz mono 16-bit output, "Portuguese" listed without a regional variant.
 
+## Text-to-speech (Gemini TTS)
+
+- In use (D33): `gemini-3.8-flash-tts`, voice Achird, opt-in with `FIDO_VOICE_TTS=gemini`; same
+  `generateContent` endpoint with `responseModalities: ["AUDIO"]`. Verified live 2026-12-09.
+- **Free-tier quota is small.** On 2026-12-10, after a day of board testing, every TTS call returned
+  HTTP 429 ("exceeded your current quota"). FIDO then falls back to macOS `say`, on the Mac and for
+  the board alike (less natural voice, no failure). Plan for the paid tier if the board talks a lot.
+- **Speaking style (D35, `FIDO_VOICE_STYLE`, off by default).** The Core can prefix the text with a
+  mood-based direction ("Fale com alegria e energia: ..."). Not verified yet: with the prefix the audio
+  got ~1.8x longer (2.8 s -> 5.1 s for the same sentence), which matches the prefix being *read aloud*.
+  Re-test by transcribing the TTS audio back before enabling it.
+

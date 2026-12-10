@@ -242,8 +242,10 @@ class GeminiProvider:
     def build_speech_body(self, request: SpeechRequest) -> dict[str, Any]:
         # Verified live 2026-12-09: generateContent with responseModalities AUDIO returns one
         # inlineData part, mimeType "audio/wav" (RIFF, 24 kHz mono 16-bit).
+        # Gemini TTS takes style as natural language before the text ("Say cheerfully: ...").
+        text = f"{request.style}: {request.text}" if request.style else request.text
         return {
-            "contents": [{"role": "user", "parts": [{"text": request.text}]}],
+            "contents": [{"role": "user", "parts": [{"text": text}]}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "speechConfig": {

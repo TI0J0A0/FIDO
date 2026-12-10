@@ -216,6 +216,8 @@ class SpeechRequest(Frozen):
     request_id: str
     text: str = Field(min_length=1, max_length=2000)
     language: Language
+    # Short speaking-style direction from FIDO Core's state (D35), e.g. "Say cheerfully".
+    style: str | None = Field(default=None, max_length=120)
     timeout_seconds: float = Field(default=45, gt=0, le=120)
 
 

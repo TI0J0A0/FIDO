@@ -34,6 +34,9 @@ that matters (memory, budget, API keys); the board only senses and expresses.
 
 - **Memory you control.** Memories are created only with `/remember`, ranked by relevance when a
   message comes in, editable with a 20-step history, exportable, and truly deleted by `/forget`.
+- **A character, not a chatbot.** A curious partner with a dry sense of humor that knows when not to
+  joke. Its simulated mood and energy set the tone of each reply, and it grows closer as familiarity
+  rises (new, friend, close). Edit it in [config/identity.json](config/identity.json).
 - **Event-driven personality.** Energy, mood, and curiosity change through typed events (battery,
   charging, conversation, idle time) applied by a pure reducer. Every change is logged with its reason.
 - **Learned interests.** Topics that recur across sessions become interests and fade after ~2 weeks.
@@ -101,7 +104,7 @@ you> /simulate battery 10
 | Command | Purpose |
 |---|---|
 | `/help` | List commands |
-| `/state` | Identity, simulated values, telemetry, visual state |
+| `/state` | Identity, simulated values, tone and relationship stage, telemetry, visual state |
 | `/remember key = value` | Save or edit a memory (the only way memories are created) |
 | `/memories` · `/history <id>` · `/forget <id>` | List, inspect edits, hard-delete |
 | `/context <message>` | Which memories that message would send to the model, and why |
@@ -214,7 +217,7 @@ money, and every design decision recorded in [docs/decisions.md](docs/decisions.
 | Document | What it covers |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Components, the agent loop, personality engine |
-| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D34) and open issues |
+| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D35) and open issues |
 | [docs/providers.md](docs/providers.md) | Gemini setup, pricing, function calling, audio |
 | [docs/gateway.md](docs/gateway.md) | Device API, token, Tailscale Funnel |
 | [docs/firmware.md](docs/firmware.md) | Firmware decisions, measurements, lessons |
