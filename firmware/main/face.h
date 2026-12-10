@@ -28,7 +28,8 @@ typedef enum {
 } face_activity_t;
 
 /* region: "eye", "head", "body", "screen"; gesture: "tap", "double_tap", "pet", "swipe_down",
-   "swipe_up". Runs inside the LVGL task: never block in it. */
+   "swipe_up", "swipe_left" (from the right edge: opens the settings screen). Runs inside the
+   LVGL task: never block in it. */
 typedef void (*face_touch_cb_t)(const char *region, const char *gesture);
 
 void face_create(face_touch_cb_t on_touch);
@@ -52,5 +53,7 @@ void face_set_wifi(bool connected);
 void face_set_timer(int remaining_s);
 /* A finished timer is ringing: alert look, blinking bell. */
 void face_set_alarm(bool ringing);
+/* Count as activity (touches on the settings screen), so FIDO doesn't nap meanwhile. */
+void face_poke(void);
 /* Seconds since the last touch, voice turn or wake-up (for the idle nap). */
 float face_idle_seconds(void);

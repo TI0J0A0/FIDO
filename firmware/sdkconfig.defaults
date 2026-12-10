@@ -52,3 +52,9 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
 
 # Status panel clock (D39)
 CONFIG_LV_FONT_MONTSERRAT_48=y
+# Settings screen text and keyboard (D43)
+CONFIG_LV_FONT_MONTSERRAT_20=y
+
+# Logs and crash reports on the USB cable (the only one we use). With UART0 as the
+# primary console the USB copy went silent ~2.4 s after boot (D42).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

@@ -79,7 +79,16 @@ HTTP/HTTPS client, boot probes), `voice.c` (button, codecs, WAV in/out), `Kconfi
 
 - **Settings in Kconfig** (`idf.py menuconfig` -> "FIDO device"): two Wi-Fi networks, gateway URL, device
   token, button GPIO, speaker volume, mic gain. They live in the git-ignored `sdkconfig`; the owner types
-  Wi-Fi passwords. Phone-based provisioning is a later step.
+  Wi-Fi passwords.
+- **Settings screen (D43, `settings.c`):** swipe left from the right edge of the face. Wi-Fi (scan, pick,
+  type the password, forget), brightness, volume (beeps at the new level), and device info (battery, Core
+  online, firmware, uptime, free RAM). Networks joined there are saved in NVS (`fido_wifi`, up to 4,
+  newest first) only after they give an IP, and are tried before the menuconfig ones. Brightness and
+  volume are saved in NVS (`fido`). The screen is built when opened and deleted when closed (no RAM or
+  CPU while FIDO is shown); it closes after 90 s without a touch, or when the talk button is pressed.
+  Labels are in English because LVGL's built-in fonts have no accented letters.
+- **Wi-Fi reconnects from a timer:** the old handler slept 2 s inside the event loop, which blocked every
+  other Wi-Fi and IP event meanwhile.
 - **One sample rate:** mic and speaker share an I2S bus, so both run at 16 kHz / 16-bit stereo; the
   board sends mono and the gateway resamples replies to 16 kHz mono.
 - **Audio in PSRAM, one turn at a time:** a 15 s buffer (~480 KB); replies up to 1.5 MB. Nothing is stored.
@@ -160,4 +169,4 @@ static Wi-Fi RX buffers. After Wi-Fi and audio, ~160 KB internal RAM stays free;
 
 1. Battery arrives: verify charging/low-battery looks, percent accuracy, and voice on battery.
 2. Send `FIDO_EVT` battery/charging events to `/v1/events` (code exists: `net_post_event`).
-3. Wi-Fi setup from the phone (provisioning) instead of menuconfig; stream audio instead of buffering.
+3. Stream audio instead of buffering. (Wi-Fi setup without menuconfig: done on the device, D43.)

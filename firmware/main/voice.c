@@ -16,6 +16,7 @@
 #include "freertos/task.h"
 #include "adpcm.h"
 #include "net.h"
+#include "settings.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 
@@ -200,6 +201,7 @@ static void on_reply_chunk(const uint8_t *data, size_t len, void *ctx)
 static int s_volume = CONFIG_FIDO_SPEAKER_VOLUME;
 static volatile bool s_wake_request;
 static volatile bool s_pet_request;
+static volatile int s_volume_request = -1;  // from the settings screen; applied by the voice task
 
 /* One timer at a time (D39): a new one replaces it. The countdown runs here, so it keeps working
    without Wi-Fi; at the end the gateway speaks the reminder (or a chime if it can't). */
@@ -267,7 +269,17 @@ static void set_sleeping(bool sleeping)
     display_lock();
     face_set_sleeping(sleeping);
     bsp_display_unlock();
-    bsp_display_brightness_set(sleeping ? 12 : 80);
+    bsp_display_brightness_set(sleeping ? 12 : settings_brightness());
+}
+
+int voice_volume(void)
+{
+    return s_volume;
+}
+
+void voice_set_volume(int volume)
+{
+    s_volume_request = volume < 10 ? 10 : (volume > 100 ? 100 : volume);
 }
 
 void voice_request_wake(void)
@@ -488,6 +500,14 @@ static void voice_task(void *arg)
                 ask_topic("wake");  // "Bom dia! ..." now and then (the gateway decides)
             }
         }
+        if (s_volume_request >= 0) {
+            static const int BEEP[] = {784};
+            s_volume = s_volume_request;
+            s_volume_request = -1;
+            esp_codec_dev_set_out_vol(s_spk, s_volume);
+            save_volume();
+            chime(BEEP, 1);  // hear the new level
+        }
         if (s_pet_request) {
             s_pet_request = false;
             if (now_us() - last_pet_event > PET_EVENT_EVERY_US || !last_pet_event) {
@@ -501,6 +521,9 @@ static void voice_task(void *arg)
             housekeeping();
         }
         if (button_down()) {
+            display_lock();
+            settings_close();  // talking: show FIDO, not the settings screen
+            bsp_display_unlock();
             if (!net_connected()) {
                 ESP_LOGW(TAG, "button pressed, but Wi-Fi/gateway is not connected");
                 face_activity(FACE_CONFUSED);

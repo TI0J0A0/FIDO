@@ -14,3 +14,6 @@ void voice_request_wake(void);
 /* A touch gesture from the face (LVGL task): wakes FIDO, counts a pet, may start a topic (D39).
    Only sets flags; the voice task does the network work. */
 void voice_on_touch(const char *region, const char *gesture);
+/* Speaker volume 10-100 (saved in NVS). The voice task applies it and beeps once. */
+int voice_volume(void);
+void voice_set_volume(int volume);

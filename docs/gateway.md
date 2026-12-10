@@ -132,7 +132,7 @@ Not done yet: token rotation.
 
 ## Reaching the Mac from anywhere: Tailscale Funnel (D34)
 
-The owner's home router (Spectrum) isolates Wi-Fi clients, so the board could reach the internet but
+The owner's home router isolates Wi-Fi clients, so the board could reach the internet but
 not the Mac on the same network. Instead of depending on the LAN, the board talks to the gateway
 **over the internet** through [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) (free on all
 plans, beta; verified 2026-12-09):

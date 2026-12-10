@@ -183,8 +183,8 @@ and duration. Never record estimates as measurements.
 
 | Step | Change | Proof |
 |---|---|---|
-| M1a | Elapsed-time `dt` with a clamp, time-based `approach`, wrapped `F.t` | Same look at 30 fps; correct after an induced stall |
-| M1b | `perf:` adds worst frame and frames over 33 ms | Log shows spikes the average hid |
+| M1a | **Done (V0, 2026-12-10).** Elapsed-time `dt` with a 100 ms clamp, time-based `approach`, `F.t` rebased hourly | Same look at 30 fps; induced-stall test not run yet |
+| M1b | **Done (V0).** `perf:` adds worst frame, frames over 28 ms, worst tick cost and worst gap | It showed 61-67 ms crouch spikes and the 32-34 ms head hop that averages hid |
 | M1c | Move pure pose/blend logic to a file compiled on the Mac for tests | Host tests for bounds, lifecycles and alarm priority |
 | M2 | Offline cue (searching glances + Wi-Fi-off icon), tired/curious refinements | Board test with Wi-Fi off |
 | M3 | Lower frame rate when idle or sleeping | Before/after `perf:` and battery-side current |

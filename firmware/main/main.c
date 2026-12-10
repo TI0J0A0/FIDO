@@ -7,6 +7,8 @@
  *   battery <= 20% -> low battery look, otherwise idle. Mood, resting and everything
  *   else stay the Core's decision once the M5 gateway exists. No Wi-Fi, no secrets.
  */
+#include <string.h>
+
 #include "bsp/esp-bsp.h"
 #include "device_events.h"
 #include "esp_heap_caps.h"
@@ -16,7 +18,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "net.h"
+#include "nvs_flash.h"
 #include "power.h"
+#include "settings.h"
 #include "voice.h"
 
 static const char *TAG = "fido";
@@ -62,6 +66,10 @@ static bool battery_changed(const power_reading_t *a, const power_reading_t *b)
 
 static void on_touch(const char *region, const char *gesture)
 {
+    if (strcmp(gesture, "swipe_left") == 0) {
+        settings_open();  // LVGL task: the lock is already held (D43)
+        return;
+    }
     device_events_touched(region, gesture);
     voice_on_touch(region, gesture);  // wake on touch, petting, topics (D39); flags only
 }
@@ -90,6 +98,7 @@ static void power_task(void *arg)
                 face_set_state(local_look(&r));
             }
             face_set_battery(r.level_percent, r.charging);  // shown in the status panel
+            settings_set_power(&r);                          // and on the settings screen
             bsp_display_unlock();
             last = r;
             have_last = true;
@@ -104,15 +113,25 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "FIDO device firmware starting (offline slice: face + battery)");
     log_internal_ram("at boot");
+    // NVS holds the saved Wi-Fi networks, brightness and volume.
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+    settings_init();
+
     bsp_display_start();
     log_internal_ram("after display");
-    bsp_display_brightness_set(80);
+    bsp_display_brightness_set(settings_brightness());
 
     display_lock();
     face_create(on_touch);
     bsp_display_unlock();
 
-    // Voice needs Wi-Fi + the gateway; without them the face still runs offline.
+    // Wi-Fi always starts (networks can be joined on the settings screen). Voice also needs the
+    // gateway; without it the face still runs offline.
     if (net_start() == ESP_OK) {
         log_internal_ram("after Wi-Fi");
         net_probe_gateway();

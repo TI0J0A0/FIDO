@@ -56,4 +56,13 @@ menu "FIDO device"
         help
             The arrival test found speech quiet at 24 dB (about 4% of full scale).
 
+    config FIDO_FACE_DEMO
+        bool "Face demo: cycle every look (for testing, not for daily use)"
+        default n
+        help
+            The face shows each look in turn, 10 s each (neutral, happy, curious, calm, tired,
+            listening, thinking, speaking, confused, affection, sleeping, charging, low battery,
+            alarm) and the 5 s perf line names the look. Only the drawing changes: voice,
+            touch, timers and the real sleep state keep working. Leave it off for daily use.
+
 endmenu

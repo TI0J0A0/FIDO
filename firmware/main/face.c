@@ -8,15 +8,21 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "lvgl.h"
+#include "sdkconfig.h"
 
-/* Palette from avatar/v1/index.html */
+#define TAG "fido_face"
+
+/* Palette 2.0 (docs/VISUAL_DESIGN_2.md). v1 values: avatar/v1/index.html. */
 #define C_BG 0x000000      // pure black: AMOLED pixels off (until the clock is known)
-#define C_SHELL 0xE3DDCF
-#define C_SHELL_DARK 0xB8B1A1
+#define C_SHELL 0xE6E0D2   // matte beige head and ears
+#define C_BODY 0xCFC7B6    // body, a step darker
+#define C_SEAM 0xD3CBBA    // forehead seam
+#define C_DETAIL 0xB9B1A0  // vents and bolts
 #define C_LEG 0x8A857A
 #define C_LEG_BACK 0x5E5B54
-#define C_VISOR 0x081013
+#define C_VISOR 0x05080A   // deep black: reads as "off" on the AMOLED
 #define C_VISOR_EDGE 0x2A3033
 #define C_TEAL 0x4DF5D8
 #define C_AMBER 0xFFB547
@@ -27,26 +33,49 @@
 #define C_HEART 0xFF5C8A
 
 #define TICK_MS 33
-#define N_SEGS 5
+#define MAX_DT_MS 100        // a longer stall (flash write, Wi-Fi) is not replayed as a jump
+#define T_REBASE_S 3600.0f   // F.t goes back by this much every hour (float precision)
+#define FRAME_BUDGET_MS 28   // render + flush target per frame (VISUAL_DESIGN_2.md)
+#define N_RING 8             // status dots around the chest core
 #define N_STARS 14
 #define N_HEARTS 6
 #define HEART_PX 28
 
+/* Eyes, in visor coordinates (the visor is 170x98): two pills, 34x44 at scale 1. */
+#define EYE_W 34
+#define EYE_H 44
+#define EYE_Y 49
+static const int EYE_X[2] = {58, 112};
+
 /* One look = a target for each number. The timer eases toward it. */
 typedef struct {
     float body_y;     // px, + is down (crouch)
-    float lid;        // 0 open .. 1 closed (top lid)
-    float cheek;      // 0 none .. 1 covers the eye from below (happy "∩" arc)
-    float eye_scale;  // 1 = normal radius
+    float lid;        // 0 open .. 1 closed (top lids, both eyes)
+    float smile;      // 0 none .. 1 a curve hides the lower eye: happy "∩" eyes
+    float eye_scale;  // 1 = normal size
     float eye_opa;    // 0..1
-    float glow_speed; // eye glow "breathing", cycles per second
+    float breath;     // chest core breathing, cycles per second
+    float blush;      // 0..1 amber cheeks
+    float wink;       // 0..1 extra lid on the right eye (confused)
+    float asym;       // 0..0.2 left eye bigger, right eye smaller (curious)
 } face_pose_t;
 
 static const face_pose_t POSES[] = {
-    [FACE_IDLE] = {0, 0, 0, 1.0f, 1.0f, 0.25f},
-    [FACE_CHARGING] = {14, 0.15f, 0.55f, 1.0f, 1.0f, 0.15f},
-    [FACE_LOW_BATTERY] = {16, 0.45f, 0, 0.9f, 0.6f, 0.12f},
+    [FACE_IDLE] = {.eye_scale = 1.0f, .eye_opa = 1.0f, .breath = 0.25f},
+    [FACE_CHARGING] = {.body_y = 14, .lid = 0.15f, .smile = 0.55f, .eye_scale = 1.0f,
+                       .eye_opa = 0.85f, .breath = 0.12f, .blush = 0.3f},
+    [FACE_LOW_BATTERY] = {.body_y = 16, .lid = 0.45f, .eye_scale = 0.9f, .eye_opa = 0.6f,
+                          .breath = 0.12f},
 };
+
+/* What the timer draws this frame. Normally the real state; the demo (CONFIG_FIDO_FACE_DEMO)
+   swaps in its own look without touching the real state that voice.c reads. */
+typedef struct {
+    face_state_t state;
+    face_activity_t activity;
+    int expression;
+    bool sleeping, alarm, pat, fake_voice;
+} face_look_t;
 
 /* Sky by time of day (D39): gradient top/bottom, ground, and what shows up in it. */
 typedef enum { SKY_UNKNOWN = -1, SKY_NIGHT, SKY_DAWN, SKY_DAY, SKY_DUSK } sky_t;
@@ -67,13 +96,21 @@ static struct {
     lv_obj_t *scr;
     lv_obj_t *rig;
     lv_obj_t *head;
-    lv_obj_t *visor, *eye, *eye_hi, *lid, *cheek;
+    lv_obj_t *visor, *eye[2], *eye_hi[2], *mask[2], *lid[2];
+    lv_obj_t *blush[2];
     lv_obj_t *ears[2];
-    lv_obj_t *segs[N_SEGS];
+    lv_obj_t *core, *ring[N_RING];
     lv_obj_t *icon;  // bolt / battery / z / ?
     face_state_t state;
     face_pose_t cur;
-    float t;              // seconds since start
+    float t;              // seconds, rebased every hour (rebase_time)
+    float frames;         // this tick's elapsed time in 33 ms frames (time-based easing)
+    uint32_t last_tick_ms;
+
+    // demo (CONFIG_FIDO_FACE_DEMO)
+    int demo_i;
+    const char *demo_name;
+    face_look_t demo;
     float next_blink, blink_t;
     float look_x, look_y, look_tx, look_ty, next_glance;
     float pat_t;          // >0 while a pat reaction plays
@@ -143,14 +180,42 @@ static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, uint32_t color)
     return l;
 }
 
+/* Eases cur toward target. rate is the fraction covered per 33 ms frame (the v1 tuning); scaling
+   it by the real elapsed time (F.frames) keeps the motion speed the same when frames run late. */
 static float approach(float cur, float target, float rate)
 {
-    return cur + (target - cur) * rate;
+    return cur + (target - cur) * (1.0f - powf(1.0f - rate, F.frames));
 }
 
 static void show(lv_obj_t *o, bool visible)
 {
-    lv_obj_set_hidden(o, !visible);
+    if (lv_obj_is_hidden(o) == visible) {
+        lv_obj_set_hidden(o, !visible);
+    }
+}
+
+/* Setting a style redraws the object even when the value is the same. These skip unchanged
+   values, so still parts of the face stop costing redraws (rule 2: small dirty regions). */
+static void set_bg_opa(lv_obj_t *o, lv_opa_t v)
+{
+    if (lv_obj_get_style_bg_opa(o, 0) != v) {
+        lv_obj_set_style_bg_opa(o, v, 0);
+    }
+}
+
+static void set_shadow_opa(lv_obj_t *o, lv_opa_t v)
+{
+    if (lv_obj_get_style_shadow_opa(o, 0) != v) {
+        lv_obj_set_style_shadow_opa(o, v, 0);
+    }
+}
+
+static void set_bg_color(lv_obj_t *o, uint32_t hex)
+{
+    lv_color_t c = lv_color_hex(hex);
+    if (!lv_color_eq(lv_obj_get_style_bg_color(o, 0), c)) {
+        lv_obj_set_style_bg_color(o, c, 0);
+    }
 }
 
 static void poke(void)
@@ -158,10 +223,17 @@ static void poke(void)
     F.last_activity = F.t;
 }
 
+void face_poke(void)
+{
+    poke();
+}
+
 /* ------------------------------------------------------------------ perf */
 
-/* Frames actually rendered and time spent rendering+flushing, logged every 5 s. */
-static uint32_t s_frames, s_busy_ms, s_start_ms;
+/* Logged every 5 s (M1b): frames rendered; render+flush time (average, worst, frames over the
+   28 ms budget); the worst tick() cost; the worst gap between ticks. Averages alone hid spikes. */
+static uint32_t s_frames, s_busy_ms, s_start_ms, s_worst_ms, s_over, s_worst_gap_ms;
+static uint32_t s_worst_tick_us;
 
 static void on_render_start(lv_event_t *e)
 {
@@ -173,8 +245,11 @@ static void on_refr_ready(lv_event_t *e)
 {
     (void)e;
     if (s_start_ms) {
+        uint32_t ms = lv_tick_elaps(s_start_ms);
         s_frames++;
-        s_busy_ms += lv_tick_elaps(s_start_ms);
+        s_busy_ms += ms;
+        if (ms > s_worst_ms) s_worst_ms = ms;
+        if (ms > FRAME_BUDGET_MS) s_over++;
         s_start_ms = 0;
     }
 }
@@ -183,9 +258,12 @@ static void perf_log(lv_timer_t *t)
 {
     (void)t;
     // Integers only: this runs on the LVGL task, whose stack is small.
-    ESP_LOGI("fido_face", "perf: %lu frames in 5 s, %lu ms avg per frame", (unsigned long)s_frames,
-             (unsigned long)(s_frames ? s_busy_ms / s_frames : 0));
-    s_frames = s_busy_ms = 0;
+    ESP_LOGI(TAG, "perf: %lu frames in 5 s, avg %lu ms, worst %lu ms, %lu over %d ms | tick worst %lu us, gap worst %lu ms%s%s",
+             (unsigned long)s_frames, (unsigned long)(s_frames ? s_busy_ms / s_frames : 0),
+             (unsigned long)s_worst_ms, (unsigned long)s_over, FRAME_BUDGET_MS,
+             (unsigned long)s_worst_tick_us, (unsigned long)s_worst_gap_ms,
+             F.demo_name ? " | look " : "", F.demo_name ? F.demo_name : "");
+    s_frames = s_busy_ms = s_worst_ms = s_over = s_worst_gap_ms = s_worst_tick_us = 0;
 }
 
 /* ------------------------------------------------------------------ hearts */
@@ -477,7 +555,10 @@ static void on_release(lv_event_t *e)
     if (F.g_pet_sent) {
         return;
     }
-    if (dy > 110 && abs(dx) < 100) {
+    if (dx < -110 && abs(dy) < 100 && F.g_start.x >= 400) {
+        // From the right edge only, so a stroke on the head stays petting (D43).
+        notify("screen", "swipe_left");
+    } else if (dy > 110 && abs(dx) < 100) {
         open_status();
         notify("screen", "swipe_down");
     } else if (dy < -110 && abs(dx) < 100) {
@@ -533,54 +614,73 @@ static void tick_idle(float dt, bool asleep)
 
 /* ------------------------------------------------------------------ animation */
 
-static void tick(lv_timer_t *timer)
+/* F.t is a float: after a few days its 33 ms steps would round off and motion would stutter.
+   Every hour, the clock and every timestamp kept against it move back by the same amount. */
+static void rebase_time(void)
 {
-    (void)timer;
-    const float dt = TICK_MS / 1000.0f;
-    F.t += dt;
-    bool asleep = F.sleeping && F.activity == FACE_ACTIVITY_NONE;
-    tick_idle(dt, asleep);
+    float *stamps[] = {&F.t,           &F.next_blink,   &F.next_glance,         &F.last_tap_t,
+                       &F.next_heart_t, &F.last_activity, &F.next_idle_act,     &F.status_until,
+                       &F.next_status_refresh};
+    for (size_t i = 0; i < sizeof stamps / sizeof stamps[0]; i++) {
+        *stamps[i] -= T_REBASE_S;
+    }
+}
 
-    face_pose_t target = POSES[F.state];
-    if (F.state == FACE_IDLE) {  // the Core's expression modulates idle only (D25)
-        switch (F.expression) {
-        case 1: target.cheek = 0.35f; break;
-        case 2: target.eye_scale = 1.1f; break;
-        case 3: target.lid = 0.15f; target.glow_speed = 0.15f; break;
-        case 4: target.lid = 0.35f; target.eye_opa = 0.8f; break;
+static face_look_t current_look(void)
+{
+#if CONFIG_FIDO_FACE_DEMO
+    if (F.demo_name) {
+        return F.demo;
+    }
+#endif
+    return (face_look_t){F.state, F.activity, F.expression, F.sleeping, F.alarm, false, false};
+}
+
+/* The look as numbers: base pose for the power state, then the Core's expression, the voice
+   activity, sleep, idle life and touch reactions, in that order (later ones win). */
+static face_pose_t target_pose(const face_look_t *L, bool asleep, float voice)
+{
+    face_pose_t target = POSES[L->state];
+    if (L->state == FACE_IDLE) {  // the Core's expression modulates idle only (D25)
+        switch (L->expression) {
+        case 1: target.smile = 0.45f; target.blush = 0.45f; break;             // happy
+        case 2: target.eye_scale = 1.08f; target.asym = 0.12f; break;          // curious
+        case 3: target.lid = 0.15f; target.breath = 0.15f; break;              // calm
+        case 4: target.lid = 0.35f; target.eye_opa = 0.8f; target.breath = 0.15f; break;  // tired
         default: break;
         }
         if (F.time_known && is_night_hour(F.hour)) {
             target.lid = fmaxf(target.lid, 0.2f);  // a little sleepy late at night
         }
     }
-    switch (F.activity) {
-    case FACE_LISTENING:
-        target.eye_scale = 1.15f; target.lid = 0; target.cheek = 0;
+    switch (L->activity) {
+    case FACE_LISTENING:  // big attentive eyes
+        target.eye_scale = 1.15f; target.lid = 0; target.smile = 0; target.asym = 0;
         F.look_tx = F.look_ty = 0;
         break;
-    case FACE_THINKING:
-        target.eye_scale = 0.75f; target.lid = 0.1f;
-        F.look_tx = 10 * cosf(F.t * 4); F.look_ty = 5 * sinf(F.t * 4);
+    case FACE_THINKING:  // smaller eyes looking up, drifting a little
+        target.eye_scale = 0.85f; target.lid = 0.05f; target.smile = 0; target.breath = 0.5f;
+        F.look_tx = 8 + 4 * cosf(F.t * 1.6f); F.look_ty = -9 + 1.5f * sinf(F.t * 1.6f);
         break;
     case FACE_SPEAKING:
-        target.eye_scale = 1.0f + 0.3f * F.voice_level; target.lid = 0;
+        target.eye_scale = 1.0f + 0.2f * voice; target.lid = 0; target.breath = 0.4f;
         break;
-    case FACE_CONFUSED:
-        target.eye_scale = 0.85f; target.lid = 0.25f;
+    case FACE_CONFUSED:  // unequal eyes, one half shut, looking aside
+        target.eye_scale = 0.95f; target.wink = 0.55f; target.asym = 0.08f; target.smile = 0;
         F.look_tx = 14; F.look_ty = -4;
         break;
     default:
         break;
     }
     if (asleep) {
-        target.lid = 0.9f; target.cheek = 0; target.eye_opa = 0.45f; target.glow_speed = 0.08f;
+        target.lid = 0.9f; target.smile = 0; target.blush = 0; target.eye_opa = 0.45f;
+        target.breath = 0.08f; target.wink = 0; target.asym = 0;
         F.look_tx = 0; F.look_ty = 6;
     }
-    if (F.yawn_t > 0) {  // eye squeezes shut and opens wide, ears droop
+    if (F.yawn_t > 0) {  // eyes squeeze shut and open wide
         float a = sinf((float)M_PI * (1 - F.yawn_t / 2.2f));
         target.lid = fmaxf(target.lid, 0.65f * a);
-        target.cheek = fmaxf(target.cheek, 0.4f * a);
+        target.smile = fmaxf(target.smile, 0.4f * a);
     }
     if (F.stretch_t > 0) {
         target.body_y += 12 * sinf((float)M_PI * (1 - F.stretch_t / 2.0f));
@@ -589,39 +689,186 @@ static void tick(lv_timer_t *timer)
         F.look_tx = 20 * cosf((float)M_PI * F.sweep_t / 2.4f);
         F.look_ty = -3;
     }
-    if (F.pat_t > 0) {
-        F.pat_t -= dt;
-        target.cheek = fmaxf(target.cheek, 0.55f);
+    if (F.pat_t > 0) {  // affection: eyes closed in a smile, cheeks glowing
+        target.smile = fmaxf(target.smile, 0.85f);
+        target.blush = 1.0f;
         target.lid = fminf(target.lid, 0.1f);
+        target.wink = 0;
     }
     if (F.trick_t > 0) {
-        F.trick_t -= dt;
-        target.cheek = 0.8f;
-        target.lid = 0;
+        target.smile = 0.8f; target.blush = 0.8f; target.lid = 0;
     }
-    if (F.alarm) {
-        target.eye_scale = 1.25f; target.lid = 0; target.cheek = 0; target.eye_opa = 1;
+    if (L->alarm) {
+        target.eye_scale = 1.25f; target.lid = 0; target.smile = 0; target.eye_opa = 1;
+        target.blush = 0; target.wink = 0; target.asym = 0;
         F.look_tx = 0; F.look_ty = -4;
     }
+    return target;
+}
+
+/* Two pill eyes. Each has its own size (asym), a lid from the top (wink adds to the right one)
+   and a visor-colored disc rising from below (smile) that leaves a happy "∩". */
+static void draw_eyes(float blink)
+{
+    float lid_both = fminf(1.0f, F.cur.lid + blink * (1 - F.cur.lid));
+    lv_opa_t opa = (lv_opa_t)(255 * F.cur.eye_opa);
+    for (int i = 0; i < 2; i++) {
+        float s = F.cur.eye_scale * (i == 0 ? 1 + F.cur.asym : 1 - F.cur.asym);
+        int w = (int)(EYE_W * s), h = (int)(EYE_H * s);
+        int cx = EYE_X[i] + (int)F.look_x, cy = EYE_Y + (int)F.look_y;
+        int x = cx - w / 2, y = cy - h / 2;
+        lv_obj_set_pos(F.eye[i], x, y);
+        lv_obj_set_size(F.eye[i], w, h);
+        set_bg_opa(F.eye[i], opa);
+        set_shadow_opa(F.eye[i], (lv_opa_t)(150 * F.cur.eye_opa));
+        lv_obj_set_pos(F.eye_hi[i], cx + w / 5 - 4, y + h / 6);
+
+        float lid = i == 1 ? fminf(1.0f, lid_both + F.cur.wink * (1 - lid_both)) : lid_both;
+        lv_obj_set_pos(F.lid[i], x - 4, 0);
+        lv_obj_set_size(F.lid[i], w + 8, (int32_t)(lid * (y + h + 2)));
+
+        int d = (int)(w * 1.6f);
+        lv_obj_set_pos(F.mask[i], cx - d / 2, (int32_t)(y + h - F.cur.smile * h * 0.8f));
+        lv_obj_set_size(F.mask[i], d, d);
+    }
+}
+
+/* Chest core: breathes (opacity follows a slow sine). The ring of dots keeps the old status jobs:
+   voice level, charge fill, low battery, alarm. */
+static void draw_chest(const face_look_t *L, bool asleep, float voice)
+{
+    float br = 0.5f + 0.5f * sinf(F.t * 2 * (float)M_PI * F.cur.breath);
+    float level = asleep ? 0.2f + 0.25f * br : 0.45f + 0.55f * br;
+    if (L->activity == FACE_SPEAKING) {
+        level = fminf(1.0f, 0.5f + 1.5f * voice);
+    }
+    uint32_t core = (L->alarm || L->state == FACE_LOW_BATTERY) ? C_AMBER : C_TEAL;
+    set_bg_color(F.core, core);
+    if (!lv_color_eq(lv_obj_get_style_shadow_color(F.core, 0), lv_color_hex(core))) {
+        lv_obj_set_style_shadow_color(F.core, lv_color_hex(core), 0);
+    }
+    set_bg_opa(F.core, (lv_opa_t)(255 * level * F.cur.eye_opa));
+    set_shadow_opa(F.core, (lv_opa_t)(200 * level * F.cur.eye_opa));
+
+    for (int i = 0; i < N_RING; i++) {
+        uint32_t color = C_TEAL;
+        lv_opa_t opa = LV_OPA_20;
+        if (L->alarm) {
+            color = C_AMBER;
+            opa = fmodf(F.t * 4, 2.0f) < 1.0f ? LV_OPA_COVER : LV_OPA_20;
+        } else if (asleep) {
+            opa = 0;
+        } else if (L->activity == FACE_LISTENING) {
+            opa = LV_OPA_COVER;
+        } else if (L->activity == FACE_THINKING) {  // a light running around the ring
+            float d = fabsf(fmodf(F.t * 8.0f, N_RING) - i);
+            d = fminf(d, N_RING - d);
+            opa = d < 1.5f ? (lv_opa_t)(LV_OPA_20 + (1 - d / 1.5f) * 200) : LV_OPA_20;
+        } else if (L->activity == FACE_SPEAKING) {
+            opa = i < (int)(voice * 2.5f * N_RING + 0.5f) ? LV_OPA_COVER : LV_OPA_20;
+        } else if (L->state == FACE_CHARGING) {  // fills up slowly, then starts over
+            int lit = (int)fmodf(F.t * 1.2f, N_RING + 1);
+            opa = i < lit ? LV_OPA_COVER : LV_OPA_20;
+        } else if (L->state == FACE_LOW_BATTERY) {
+            color = C_RED;
+            opa = (i == 0 && fmodf(F.t, 1.0f) < 0.5f) ? LV_OPA_COVER : (i == 0 ? LV_OPA_30 : 0);
+        }
+        set_bg_color(F.ring[i], color);
+        set_bg_opa(F.ring[i], opa);
+    }
+}
+
+#if CONFIG_FIDO_FACE_DEMO
+/* Demo: every look in turn, 10 s each, so each state can be seen and measured (the perf line
+   names the look). Only the drawing changes: the real state, sleep and timers stay as they are. */
+typedef struct {
+    const char *name;
+    face_look_t look;
+} demo_step_t;
+
+static const demo_step_t DEMO[] = {
+    {"neutral", {.state = FACE_IDLE}},
+    {"happy", {.state = FACE_IDLE, .expression = 1}},
+    {"curious", {.state = FACE_IDLE, .expression = 2}},
+    {"calm", {.state = FACE_IDLE, .expression = 3}},
+    {"tired", {.state = FACE_IDLE, .expression = 4}},
+    {"listening", {.state = FACE_IDLE, .activity = FACE_LISTENING}},
+    {"thinking", {.state = FACE_IDLE, .activity = FACE_THINKING}},
+    {"speaking", {.state = FACE_IDLE, .activity = FACE_SPEAKING, .fake_voice = true}},
+    {"confused", {.state = FACE_IDLE, .activity = FACE_CONFUSED}},
+    {"affection", {.state = FACE_IDLE, .pat = true}},
+    {"sleeping", {.state = FACE_IDLE, .sleeping = true}},
+    {"charging", {.state = FACE_CHARGING}},
+    {"low_battery", {.state = FACE_LOW_BATTERY}},
+    {"alarm", {.state = FACE_IDLE, .alarm = true}},
+};
+
+static void demo_next(lv_timer_t *t)
+{
+    (void)t;
+    const demo_step_t *s = &DEMO[F.demo_i];
+    F.demo = s->look;
+    F.demo_name = s->name;
+    F.demo_i = (F.demo_i + 1) % (int)(sizeof DEMO / sizeof DEMO[0]);
+    ESP_LOGI(TAG, "demo: %s", s->name);
+}
+#endif
+
+static void tick(lv_timer_t *timer)
+{
+    (void)timer;
+    int64_t t0 = esp_timer_get_time();
+
+    // M1a: motion follows the real elapsed time, so late frames do not slow the animation down.
+    uint32_t now = lv_tick_get();
+    uint32_t gap = F.last_tick_ms ? lv_tick_diff(now, F.last_tick_ms) : TICK_MS;
+    F.last_tick_ms = now;
+    if (gap > s_worst_gap_ms) s_worst_gap_ms = gap;
+    const float dt = (gap < MAX_DT_MS ? gap : MAX_DT_MS) / 1000.0f;
+    F.frames = dt / (TICK_MS / 1000.0f);
+    F.t += dt;
+    if (F.t > T_REBASE_S + 60) {
+        rebase_time();
+    }
+
+    face_look_t L = current_look();
+    bool asleep = L.sleeping && L.activity == FACE_ACTIVITY_NONE;
+    float voice = F.voice_level;
+    if (L.fake_voice) {
+        voice = 0.4f * fabsf(sinf(F.t * 11) * sinf(F.t * 2.7f + 1));
+    }
+    if (L.pat) {
+        F.pat_t = 0.5f;
+        if (F.t >= F.next_heart_t) {
+            spawn_heart();
+            F.next_heart_t = F.t + 0.6f;
+        }
+    }
+    tick_idle(dt, asleep);
+
+    face_pose_t target = target_pose(&L, asleep, voice);
+    if (F.pat_t > 0) F.pat_t -= dt;
+    if (F.trick_t > 0) F.trick_t -= dt;
 
     F.cur.body_y = approach(F.cur.body_y, target.body_y, 0.12f);
     F.cur.lid = approach(F.cur.lid, target.lid, 0.2f);
-    F.cur.cheek = approach(F.cur.cheek, target.cheek, 0.2f);
+    F.cur.smile = approach(F.cur.smile, target.smile, 0.2f);
     F.cur.eye_scale = approach(F.cur.eye_scale, target.eye_scale, 0.15f);
     F.cur.eye_opa = approach(F.cur.eye_opa, target.eye_opa, 0.1f);
-    F.cur.glow_speed = approach(F.cur.glow_speed, target.glow_speed, 0.1f);
+    F.cur.breath = approach(F.cur.breath, target.breath, 0.1f);
+    F.cur.blush = approach(F.cur.blush, target.blush, 0.12f);
+    F.cur.wink = approach(F.cur.wink, target.wink, 0.2f);
+    F.cur.asym = approach(F.cur.asym, target.asym, 0.15f);
 
     // Body: only the eased crouch, so it settles and then stays still.
     lv_obj_set_y(F.rig, (int32_t)lroundf(F.cur.body_y));
 
-    // Head hops while patted, higher for a trick (small area to redraw).
+    // Head hops only for the short double-tap trick. Moving the 240x210 head redraws all of it
+    // every frame: measured 32-34 ms average when it hopped through petting and the alarm
+    // (budget 28), so those now use eyes, cheeks, hearts, ears and the ring instead.
     float hop = 0;
     if (F.trick_t > 0) {
         hop = -fabsf(sinf(F.t * 2 * (float)M_PI * 1.25f)) * 16;
-    } else if (F.pat_t > 0) {
-        hop = -fabsf(sinf(F.t * 2 * (float)M_PI * 2.5f)) * 8;
-    } else if (F.alarm) {
-        hop = -fabsf(sinf(F.t * 2 * (float)M_PI * 3.0f)) * 6;
     }
     lv_obj_set_y(F.head, (int32_t)(14 + hop));
 
@@ -633,12 +880,12 @@ static void tick(lv_timer_t *timer)
     }
     if (F.blink_t > 0) {
         F.blink_t -= dt;
-        blink = sinf((1 - F.blink_t / 0.26f) * (float)M_PI);
+        blink = F.blink_t > 0 ? sinf((1 - F.blink_t / 0.26f) * (float)M_PI) : 0;
     }
 
     // Glances.
-    if (F.state == FACE_IDLE && F.activity == FACE_ACTIVITY_NONE && F.t >= F.next_glance &&
-        F.sweep_t <= 0) {
+    if (L.state == FACE_IDLE && L.activity == FACE_ACTIVITY_NONE && F.t >= F.next_glance &&
+        F.sweep_t <= 0 && !asleep) {
         bool center = (esp_random() % 3) == 0;
         F.look_tx = center ? 0 : frand(-20, 20);
         F.look_ty = center ? 0 : frand(-8, 8);
@@ -647,31 +894,24 @@ static void tick(lv_timer_t *timer)
     F.look_x = approach(F.look_x, F.look_tx, 0.18f);
     F.look_y = approach(F.look_y, F.look_ty, 0.18f);
 
-    // Eye: circle of radius 28 at visor center (85, 49), scaled and offset by the glance.
-    int r = (int)(28 * F.cur.eye_scale);
-    int cx = 85 + (int)F.look_x, cy = 49 + (int)F.look_y;
-    lv_obj_set_pos(F.eye, cx - r, cy - r);
-    lv_obj_set_size(F.eye, 2 * r, 2 * r);
-    lv_obj_set_style_bg_opa(F.eye, (lv_opa_t)(255 * F.cur.eye_opa), 0);
-    // "Breathing" is the eye glow pulsing slowly, not the body moving.
-    float breath = 0.5f + 0.5f * sinf(F.t * 2 * (float)M_PI * F.cur.glow_speed);
-    lv_obj_set_style_shadow_opa(F.eye, (lv_opa_t)((110 + 130 * breath) * F.cur.eye_opa), 0);
-    lv_obj_set_style_shadow_spread(F.eye, (int32_t)(2 + 4 * breath), 0);
-    lv_obj_set_pos(F.eye_hi, cx + r / 3, cy - r / 2);
+    draw_eyes(blink);
 
-    // Lid comes down from the top; cheek comes up from below (∩ eye when happy).
-    float lid = fminf(1.0f, F.cur.lid + blink * (1 - F.cur.lid));
-    lv_obj_set_height(F.lid, (int32_t)(lid * (cy + r + 2)));
-    lv_obj_set_y(F.cheek, (int32_t)(cy + r - F.cur.cheek * r * 1.2f));
+    // Cheeks: amber glow, only when there is something to show.
+    for (int i = 0; i < 2; i++) {
+        show(F.blush[i], F.cur.blush > 0.02f);
+        lv_opa_t b = (lv_opa_t)(230 * F.cur.blush);
+        set_bg_opa(F.blush[i], b);
+        set_shadow_opa(F.blush[i], b);
+    }
 
     // Ears: each twitches on its own rhythm; flat while patted or yawning; up when listening.
     for (int i = 0; i < 2; i++) {
         float y = 8;
-        if (F.activity == FACE_LISTENING || F.alarm) {
+        if (L.activity == FACE_LISTENING || L.alarm) {
             y -= 12;
         } else if (F.trick_t > 0) {
             y -= (fmodf(F.t * 6 + i, 2.0f) < 1.0f) ? 14 : 0;  // alternate wiggle
-        } else if (asleep || F.pat_t > 0 || F.yawn_t > 0 || F.state == FACE_LOW_BATTERY) {
+        } else if (asleep || F.pat_t > 0 || F.yawn_t > 0 || L.state == FACE_LOW_BATTERY) {
             y += 12;
         } else if (fmodf(F.t + i * 3.1f, i ? 8.3f : 6.7f) < 0.35f) {
             y -= 10;
@@ -679,36 +919,7 @@ static void tick(lv_timer_t *timer)
         lv_obj_set_y(F.ears[i], (int32_t)y);
     }
 
-    // Chest panel: idle scan, charging fill, low-battery blink, alarm flash.
-    for (int i = 0; i < N_SEGS; i++) {
-        uint32_t color = C_TEAL;
-        lv_opa_t opa = LV_OPA_20;
-        if (F.alarm) {
-            color = C_AMBER;
-            opa = fmodf(F.t * 4, 2.0f) < 1.0f ? LV_OPA_COVER : LV_OPA_20;
-        } else if (asleep) {
-            opa = 0;  // dark chest while sleeping
-        } else if (F.activity == FACE_LISTENING) {
-            opa = LV_OPA_COVER;
-        } else if (F.activity == FACE_THINKING) {
-            float d = fabsf(fmodf(F.t * 5.0f, N_SEGS + 2) - 1 - i);
-            opa = d < 1 ? (lv_opa_t)(LV_OPA_20 + (1 - d) * 200) : LV_OPA_20;
-        } else if (F.activity == FACE_SPEAKING) {
-            opa = i < (int)(F.voice_level * 2.5f * N_SEGS + 0.5f) ? LV_OPA_COVER : LV_OPA_20;
-        } else if (F.state == FACE_IDLE) {
-            float d = fabsf(fmodf(F.t * 1.2f, N_SEGS + 2) - 1 - i);
-            opa = d < 1 ? (lv_opa_t)(LV_OPA_20 + (1 - d) * 200) : LV_OPA_20;
-        } else if (F.state == FACE_CHARGING) {
-            color = C_AMBER;
-            int lit = (int)fmodf(F.t * 1.5f, N_SEGS + 1);
-            opa = i < lit ? LV_OPA_COVER : LV_OPA_20;
-        } else {
-            color = C_RED;
-            opa = (i == 0 && fmodf(F.t, 1.0f) < 0.5f) ? LV_OPA_COVER : (i == 0 ? LV_OPA_30 : 0);
-        }
-        lv_obj_set_style_bg_color(F.segs[i], lv_color_hex(color), 0);
-        lv_obj_set_style_bg_opa(F.segs[i], opa, 0);
-    }
+    draw_chest(&L, asleep, voice);
 
     // Timer chip blinks while the alarm rings.
     if (F.alarm) {
@@ -719,6 +930,9 @@ static void tick(lv_timer_t *timer)
     tick_sky(dt);
     tick_hearts(dt);
     tick_status();
+
+    uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+    if (us > s_worst_tick_us) s_worst_tick_us = us;
 }
 
 /* ------------------------------------------------------------------ build */
@@ -808,12 +1022,24 @@ void face_create(face_touch_cb_t on_touch)
     box(F.rig, 160, 320, 40, 90, 17, C_LEG);
     box(F.rig, 280, 320, 40, 90, 17, C_LEG);
 
-    // Body and chest status panel.
-    box(F.rig, 132, 222, 216, 134, 46, C_SHELL_DARK);
-    lv_obj_t *panel = box(F.rig, 190, 282, 100, 36, 12, C_PANEL);
-    for (int i = 0; i < N_SEGS; i++) {
-        F.segs[i] = box(panel, 8 + i * 18, 11, 12, 14, 3, C_TEAL);
+    // Body with side vents.
+    box(F.rig, 132, 222, 216, 134, 46, C_BODY);
+    for (int i = 0; i < 3; i++) {
+        box(F.rig, 146, 268 + i * 10, 14, 3, 1, C_DETAIL);
+        box(F.rig, 320, 268 + i * 10, 14, 3, 1, C_DETAIL);
     }
+
+    // Chest: a dark round panel, the breathing core, and a ring of 8 status dots (radius 20).
+    lv_obj_t *panel = box(F.rig, 240 - 27, 298 - 27, 54, 54, LV_RADIUS_CIRCLE, C_PANEL);
+    for (int i = 0; i < N_RING; i++) {
+        float a = -(float)M_PI / 2 + i * 2 * (float)M_PI / N_RING;
+        F.ring[i] = box(panel, (int)lroundf(27 + 20 * cosf(a)) - 3,
+                        (int)lroundf(27 + 20 * sinf(a)) - 3, 6, 6, LV_RADIUS_CIRCLE, C_TEAL);
+        lv_obj_set_style_bg_opa(F.ring[i], LV_OPA_20, 0);
+    }
+    F.core = box(panel, 27 - 9, 27 - 9, 18, 18, LV_RADIUS_CIRCLE, C_TEAL);
+    lv_obj_set_style_shadow_color(F.core, lv_color_hex(C_TEAL), 0);
+    lv_obj_set_style_shadow_width(F.core, 14, 0);
 
     // Collar and "F" tag.
     box(F.rig, 196, 212, 88, 20, 10, C_COLLAR);
@@ -836,20 +1062,43 @@ void face_create(face_touch_cb_t on_touch)
         box(F.ears[i], 8, 6, 16, 12, 6, C_AMBER);
     }
     box(F.head, 8, 56, 224, 150, 58, C_SHELL);
+    box(F.head, 88, 69, 64, 3, 1, C_SEAM);                        // forehead seam
+    box(F.head, 14, 124, 8, 8, LV_RADIUS_CIRCLE, C_DETAIL);       // side bolts
+    box(F.head, 218, 124, 8, 8, LV_RADIUS_CIRCLE, C_DETAIL);
 
-    // Visor: children are clipped to its rounded shape.
+    // Cheeks: amber glows beside the visor, hidden until happy or petted.
+    for (int i = 0; i < 2; i++) {
+        F.blush[i] = box(F.head, i ? 199 : 15, 163, 26, 14, LV_RADIUS_CIRCLE, C_AMBER);
+        lv_obj_set_style_shadow_color(F.blush[i], lv_color_hex(C_AMBER), 0);
+        lv_obj_set_style_shadow_width(F.blush[i], 12, 0);
+        lv_obj_set_style_bg_opa(F.blush[i], 0, 0);
+        lv_obj_set_style_shadow_opa(F.blush[i], 0, 0);
+        show(F.blush[i], false);
+    }
+
+    // Visor: children are clipped to its rounded shape. Drawing order inside it: eyes,
+    // highlights, smile discs, lids (draw_eyes moves them every frame).
     F.visor = box(F.head, 35, 84, 170, 98, 44, C_VISOR);
     lv_obj_set_style_border_color(F.visor, lv_color_hex(C_VISOR_EDGE), 0);
     lv_obj_set_style_border_width(F.visor, 4, 0);
     lv_obj_set_style_clip_corner(F.visor, true, 0);
 
-    F.eye = box(F.visor, 57, 21, 56, 56, LV_RADIUS_CIRCLE, C_TEAL);
-    lv_obj_set_style_shadow_color(F.eye, lv_color_hex(C_TEAL), 0);
-    lv_obj_set_style_shadow_width(F.eye, 24, 0);
-    F.eye_hi = box(F.visor, 96, 28, 12, 12, LV_RADIUS_CIRCLE, 0xFFFFFF);
-    lv_obj_set_style_bg_opa(F.eye_hi, LV_OPA_80, 0);
-    F.cheek = box(F.visor, 35, 120, 100, 100, LV_RADIUS_CIRCLE, C_VISOR);
-    F.lid = box(F.visor, 0, 0, 170, 0, 0, C_VISOR);
+    for (int i = 0; i < 2; i++) {
+        F.eye[i] = box(F.visor, EYE_X[i] - EYE_W / 2, EYE_Y - EYE_H / 2, EYE_W, EYE_H,
+                       LV_RADIUS_CIRCLE, C_TEAL);
+        lv_obj_set_style_shadow_color(F.eye[i], lv_color_hex(C_TEAL), 0);
+        lv_obj_set_style_shadow_width(F.eye[i], 16, 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        F.eye_hi[i] = box(F.visor, EYE_X[i] + 4, EYE_Y - 16, 8, 8, LV_RADIUS_CIRCLE, 0xFFFFFF);
+        lv_obj_set_style_bg_opa(F.eye_hi[i], LV_OPA_80, 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        F.mask[i] = box(F.visor, EYE_X[i] - 27, 120, 54, 54, LV_RADIUS_CIRCLE, C_VISOR);
+    }
+    for (int i = 0; i < 2; i++) {
+        F.lid[i] = box(F.visor, EYE_X[i] - 21, 0, 42, 0, 0, C_VISOR);
+    }
 
     // Status icon above the head (hidden in idle).
     F.icon = lv_label_create(scr);
@@ -866,8 +1115,16 @@ void face_create(face_touch_cb_t on_touch)
     lv_display_add_event_cb(disp, on_render_start, LV_EVENT_RENDER_START, NULL);
     lv_display_add_event_cb(disp, on_refr_ready, LV_EVENT_REFR_READY, NULL);
     lv_timer_create(perf_log, 5000, NULL);
+
+#if CONFIG_FIDO_FACE_DEMO
+    ESP_LOGW(TAG, "face demo on: cycling every look (CONFIG_FIDO_FACE_DEMO)");
+    demo_next(NULL);
+    lv_timer_create(demo_next, 10000, NULL);
+#endif
 }
 
+/* 2.0: the eyes stay teal in every state; low battery shows in the lids, the amber core and the
+   red ring dot (draw_chest). */
 void face_set_state(face_state_t state)
 {
     F.state = state;
@@ -875,21 +1132,16 @@ void face_set_state(face_state_t state)
     case FACE_CHARGING:
         lv_label_set_text(F.icon, LV_SYMBOL_CHARGE);
         lv_obj_set_style_text_color(F.icon, lv_color_hex(C_AMBER), 0);
-        lv_obj_set_style_bg_color(F.eye, lv_color_hex(C_TEAL), 0);
         break;
     case FACE_LOW_BATTERY:
         lv_label_set_text(F.icon, LV_SYMBOL_BATTERY_1);
         lv_obj_set_style_text_color(F.icon, lv_color_hex(C_RED), 0);
-        lv_obj_set_style_bg_color(F.eye, lv_color_hex(C_AMBER), 0);
-        lv_obj_set_style_shadow_color(F.eye, lv_color_hex(C_AMBER), 0);
-        return;
+        break;
     default:
         lv_label_set_text(F.icon, F.sleeping ? "z" : "");
         lv_obj_set_style_text_color(F.icon, lv_color_hex(C_TEAL), 0);
-        lv_obj_set_style_bg_color(F.eye, lv_color_hex(C_TEAL), 0);
         break;
     }
-    lv_obj_set_style_shadow_color(F.eye, lv_color_hex(C_TEAL), 0);
 }
 
 void face_set_activity(face_activity_t activity)
