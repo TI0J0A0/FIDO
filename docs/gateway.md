@@ -9,8 +9,8 @@ the expression, and the operational state (D33).
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/v1/health` | none | `{"ok": true}`; used by the board's boot probe |
-| POST | `/v1/voice` | Bearer | Body: WAV, 16-bit (any rate; max `FIDO_VOICE_MAX_SECONDS`). Reply: 16 kHz mono WAV plus headers `X-Fido-Expression`, `X-Fido-State`, `X-Fido-Ok`, `X-Fido-Transcript`, `X-Fido-Reply` (percent-encoded UTF-8) |
-| POST | `/v1/events` | Bearer | One device event (`device.battery_updated`, `device.charging_changed`); `device.touched` is accepted (202) but not handled yet |
+| POST | `/v1/voice` | Bearer | Body: WAV (16-bit, any rate) or ADPCM (`Content-Type: audio/x-fido-adpcm`); max `FIDO_VOICE_MAX_SECONDS`. Reply: 16 kHz mono audio, ADPCM if `Accept: audio/x-fido-adpcm`, else WAV; headers `X-Fido-Expression`, `X-Fido-State`, `X-Fido-Ok`, `X-Fido-Transcript`, `X-Fido-Reply` (percent-encoded UTF-8), `X-Fido-Timing`, and `X-Fido-Command` for device commands (empty body) |
+| POST | `/v1/events` | Bearer | One device event: `device.battery_updated`, `device.charging_started` / `stopped`, `device.idle`, `device.woke`; `device.touched` is accepted (202) but not handled yet |
 | GET | `/v1/visual` | Bearer | The current `VisualState` |
 
 Errors are JSON `{"error": code, "message": ...}`: 400 `bad_audio`, 401, 413 (body over 1 MB), 422
@@ -18,6 +18,39 @@ Errors are JSON `{"error": code, "message": ...}`: 400 `bad_audio`, 401, 413 (bo
 
 Reply audio is converted to **16 kHz mono** before it is sent, because the board runs its mic and
 speaker together on one I2S bus at 16 kHz (Gemini TTS answers at 24 kHz, `say` at 16 kHz).
+
+## Voice commands (D36)
+
+After speech-to-text, the transcript is matched against anchored command phrases (filler words such
+as "fido", "por favor", "pode" removed first). A match skips the model and speech synthesis:
+
+| Command | Examples | Board | Core |
+|---|---|---|---|
+| `volume_up` / `volume_down` | "aumenta o volume", "fala mais alto", "abaixa o volume", "turn it down" | ±10 (10-100), saved in NVS, chime | logged only |
+| `sleep` | "vai dormir", "pode ir dormir", "go to sleep" | dim screen, closed eye, "z", chime | `device.idle` -> resting |
+| `wake` | "acorda", "fido acordar", "wake up"; or a tap on the screen | normal face, chime | `device.woke` -> not resting |
+
+Questions that merely contain the words ("como aumentar o volume da TV?") still go to the model.
+`/talk` on the Mac applies sleep/wake too.
+
+## Audio format and latency (D37)
+
+The link (phone hotspot + Funnel) measured ~25 KB/s, below raw 16 kHz 16-bit audio (32 KB/s), so
+replies stuttered. The board now sends and accepts **IMA ADPCM** (`audio/x-fido-adpcm`): mono 16 kHz,
+4 bits per sample (8 KB/s), one continuous stream starting at predictor 0 / index 0, low nibble
+first. `src/fido/gateway/adpcm.py` and `firmware/main/adpcm.c` produce identical bytes (checked by
+compiling the C codec on the Mac). Voice turns also ask the model for one or two short sentences.
+
+Board measurements (2026-12-10, iPhone hotspot, `say` voice because the TTS free quota was used up):
+
+| Stage | Before | After |
+|---|---|---|
+| Connect (TLS via Funnel) | ~2.1 s every turn | ~2.1 s once, then 0 (keep-alive) |
+| Upload 3-5 s of speech | 0.7-2.0 s | 0.3-0.4 s |
+| Server: STT + reply + TTS | 5.5-6.5 s (Gemini TTS ~3.5 s) | 3.5-3.8 s (`say` ~1 s) |
+| Reply stream | slower than playback (stutter) | real time, no stutter |
+| Time to first sound | ~8 s | ~4 s (~6 s with Gemini TTS) |
+| Device command | - | ~2.3 s |
 
 ## Device token
 

@@ -9,6 +9,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -48,7 +49,6 @@ static void use_network(int i)
     ESP_LOGI(TAG, "trying Wi-Fi %d '%s'", i + 1, NETWORKS[i].ssid);
 }
 #define CONNECTED_BIT BIT0
-#define MAX_REPLY_BYTES (1536 * 1024)  // ~48 s of 16 kHz mono audio
 
 bool net_configured(void)
 {
@@ -120,21 +120,30 @@ esp_err_t net_start(void)
 
 typedef struct {
     gateway_reply_t *out;
-    size_t cap;
-    bool overflow;
 } http_ctx_t;
 
 static esp_err_t on_http(esp_http_client_event_t *e)
 {
     http_ctx_t *ctx = e->user_data;
-    if (e->event_id == HTTP_EVENT_ON_HEADER && ctx) {
+    if (e->event_id == HTTP_EVENT_ON_HEADER && ctx && ctx->out) {
         if (strcasecmp(e->header_key, "X-Fido-Expression") == 0) {
             strlcpy(ctx->out->expression, e->header_value, sizeof ctx->out->expression);
         } else if (strcasecmp(e->header_key, "X-Fido-State") == 0) {
             strlcpy(ctx->out->state, e->header_value, sizeof ctx->out->state);
+        } else if (strcasecmp(e->header_key, "X-Fido-Command") == 0) {
+            strlcpy(ctx->out->command, e->header_value, sizeof ctx->out->command);
+        } else if (strcasecmp(e->header_key, "X-Fido-Timing") == 0) {
+            strlcpy(ctx->out->timing, e->header_value, sizeof ctx->out->timing);
         }
     }
     return ESP_OK;
+}
+
+static void set_auth(esp_http_client_handle_t c)
+{
+    char auth[16 + sizeof(CONFIG_FIDO_DEVICE_TOKEN)];
+    snprintf(auth, sizeof auth, "Bearer %s", CONFIG_FIDO_DEVICE_TOKEN);
+    esp_http_client_set_header(c, "Authorization", auth);
 }
 
 static esp_http_client_handle_t client_for(const char *path, int timeout_ms, http_ctx_t *ctx)
@@ -152,66 +161,119 @@ static esp_http_client_handle_t client_for(const char *path, int timeout_ms, htt
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (c) {
-        char auth[16 + sizeof(CONFIG_FIDO_DEVICE_TOKEN)];
-        snprintf(auth, sizeof auth, "Bearer %s", CONFIG_FIDO_DEVICE_TOKEN);
-        esp_http_client_set_header(c, "Authorization", auth);
+        set_auth(c);
     }
     return c;
 }
 
-esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *out)
+/* One persistent connection for voice turns: the TLS handshake through Funnel costs ~2 s, so it is
+   paid once and reused (keep-alive). If the server or Funnel dropped it, the turn retries once on
+   a fresh connection. Only the voice task uses it. */
+static esp_http_client_handle_t s_voice;
+
+static void voice_client_reset(void)
+{
+    if (s_voice) {
+        esp_http_client_close(s_voice);
+        esp_http_client_cleanup(s_voice);
+        s_voice = NULL;
+    }
+}
+
+static esp_http_client_handle_t voice_client(void)
+{
+    if (!s_voice) {
+        s_voice = client_for("/v1/voice", 60000, NULL);
+        if (s_voice) {
+            // ADPCM both ways (D37): 4x fewer bytes than WAV over the hotspot + Funnel link.
+            esp_http_client_set_header(s_voice, "Content-Type", "audio/x-fido-adpcm");
+            esp_http_client_set_header(s_voice, "Accept", "audio/x-fido-adpcm");
+        }
+    }
+    return s_voice;
+}
+
+static int64_t ms_now(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
+/* Returns ESP_ERR_INVALID_RESPONSE when the connection failed before any reply byte arrived
+   (safe to retry), another error after that. */
+static esp_err_t voice_attempt(const uint8_t *wav, size_t wav_len, gateway_reply_t *out,
+                               net_audio_sink_t sink, void *sink_ctx)
+{
+    static uint8_t buf[4096];
+    http_ctx_t ctx = {.out = out};
+    esp_http_client_handle_t c = voice_client();
+    if (!c) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_http_client_set_user_data(c, &ctx);
+    int64_t t0 = ms_now();
+    if (esp_http_client_open(c, (int)wav_len) != ESP_OK) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    int64_t t1 = ms_now();
+    for (size_t sent = 0; sent < wav_len;) {
+        int n = esp_http_client_write(c, (const char *)wav + sent, (int)(wav_len - sent));
+        if (n <= 0) {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        sent += (size_t)n;
+    }
+    int64_t t2 = ms_now();
+    int64_t len = esp_http_client_fetch_headers(c);
+    out->http_status = esp_http_client_get_status_code(c);
+    if (len < 0 || out->http_status <= 0) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    int64_t t3 = ms_now();
+    esp_err_t err = ESP_OK;
+    if (out->http_status == 200) {
+        size_t got = 0;
+        while (got < (size_t)len) {
+            int n = esp_http_client_read(c, (char *)buf, (int)sizeof buf);
+            if (n <= 0) {
+                err = ESP_FAIL;
+                break;
+            }
+            got += (size_t)n;
+            if (sink) {
+                sink(buf, (size_t)n, sink_ctx);  // playback starts with the first chunk
+            }
+        }
+        out->audio_len = got;
+    } else {
+        char msg[160] = {0};
+        esp_http_client_read(c, msg, sizeof msg - 1);
+        ESP_LOGW(TAG, "gateway HTTP %d: %s", out->http_status, msg);
+    }
+    ESP_LOGI(TAG, "turn timing (ms): connect %lld, upload %lld, server %lld, stream %lld | %s",
+             t1 - t0, t2 - t1, t3 - t2, ms_now() - t3, out->timing);
+    if (err != ESP_OK || !esp_http_client_is_complete_data_received(c)) {
+        voice_client_reset();  // a half-read response would poison the next turn
+    }
+    return err;
+}
+
+esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *out,
+                         net_audio_sink_t sink, void *sink_ctx)
 {
     memset(out, 0, sizeof *out);
     if (!net_connected()) {
         return ESP_ERR_INVALID_STATE;
     }
-    http_ctx_t ctx = {.out = out, .cap = MAX_REPLY_BYTES};
-    esp_http_client_handle_t c = client_for("/v1/voice", 60000, &ctx);
-    if (!c) {
-        return ESP_ERR_NO_MEM;
-    }
-    esp_http_client_set_header(c, "Content-Type", "audio/wav");
-    esp_err_t err = esp_http_client_open(c, (int)wav_len);
-    if (err == ESP_OK) {
-        size_t sent = 0;
-        while (sent < wav_len) {
-            int n = esp_http_client_write(c, (const char *)wav + sent, (int)(wav_len - sent));
-            if (n <= 0) {
-                err = ESP_FAIL;
-                break;
-            }
-            sent += (size_t)n;
+    esp_err_t err = voice_attempt(wav, wav_len, out, sink, sink_ctx);
+    if (err == ESP_ERR_INVALID_RESPONSE) {
+        ESP_LOGI(TAG, "connection was stale; retrying on a fresh one");
+        voice_client_reset();
+        memset(out, 0, sizeof *out);
+        err = voice_attempt(wav, wav_len, out, sink, sink_ctx);
+        if (err == ESP_ERR_INVALID_RESPONSE) {
+            voice_client_reset();
+            err = ESP_ERR_HTTP_CONNECT;
         }
-    }
-    if (err == ESP_OK) {
-        int64_t len = esp_http_client_fetch_headers(c);
-        out->http_status = esp_http_client_get_status_code(c);
-        if (out->http_status == 200 && len > 44 && len <= MAX_REPLY_BYTES) {
-            out->audio = heap_caps_malloc((size_t)len, MALLOC_CAP_SPIRAM);
-            size_t got = 0;
-            while (out->audio && got < (size_t)len) {
-                int n = esp_http_client_read(c, (char *)out->audio + got, (int)(len - got));
-                if (n <= 0) {
-                    break;
-                }
-                got += (size_t)n;
-            }
-            out->audio_len = got;
-            if (got != (size_t)len) {
-                err = ESP_FAIL;
-            }
-        } else if (out->http_status != 200) {
-            char msg[160] = {0};
-            esp_http_client_read(c, msg, sizeof msg - 1);
-            ESP_LOGW(TAG, "gateway HTTP %d: %s", out->http_status, msg);
-        }
-    }
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
-    if (err != ESP_OK && out->audio) {
-        free(out->audio);
-        out->audio = NULL;
-        out->audio_len = 0;
     }
     return err;
 }

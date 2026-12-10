@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from fido.config import FidoConfig
 from fido.core.character import Tone, speaking_style, tone_for
 from fido.core.clock import Clock, SystemClock
+from fido.core.commands import CommandMatch, DeviceCommand
 from fido.core.contracts import (
     NO_SPEECH,
     AudioClip,
@@ -92,8 +93,10 @@ from fido.policy.budget import (
     Decision,
     PricingTable,
     Spend,
+    budget_alerts,
     decide,
     estimate_input_tokens,
+    format_usd,
     load_pricing,
     usd_to_micro,
 )
@@ -104,6 +107,10 @@ from fido.providers.base import Synthesizer, TextProvider, Transcriber
 LANGUAGE_MEMORY_KEYS = ("preferred_language", "language")
 MAX_TOOL_CALLS_PER_ROUND = 4
 AUDIO_TOKENS_PER_SECOND = 32
+SPOKEN_TURN_RULE = (
+    "\nThis turn arrived by voice and your reply will be spoken aloud: answer in one or two short "
+    "sentences (about 30 words), no lists, no markdown, no emoji."
+)
 TTS_TOKENS_PER_SECOND = 25  # observed live: 79 tokens for 3.13 s
 _PT_MARKERS = {
     "oi",
@@ -201,6 +208,7 @@ class FidoCore:
         self.engine = PersonalityEngine(repository, clock, identity.baseline, rules)
         self.interest_rules = InterestRules()
         self._voice_turns = 0
+        self._budget_warned: set[tuple[str, str, float]] = set()
         self.tools = tools if tools is not None else default_registry()
         self.engine.ensure_initialized()
         self._system_instructions = build_system_instructions(identity)
@@ -427,7 +435,23 @@ class FidoCore:
             return None
         return speaking_style(tone.label, language) if tone else None
 
-    def handle_user_input(self, raw_text: str) -> TurnResult:
+    def apply_command(self, match: CommandMatch) -> VisualState:
+        """Run a device voice command (D36). Sleep/wake change the Core's resting state; volume is
+        the board's business, so the Core only logs it. No model call, no stored message."""
+        if match.command is DeviceCommand.SLEEP:
+            self.submit_event(
+                new_event(EventType.DEVICE_IDLE, EventSource.DEVICE, self.clock.now())
+            )
+        elif match.command is DeviceCommand.WAKE:
+            self.submit_event(
+                new_event(EventType.DEVICE_WOKE, EventSource.DEVICE, self.clock.now())
+            )
+        log_event("command.applied", command=str(match.command))
+        return derive_visual_state(self.engine.preview(), self.engine.rules)
+
+    def handle_user_input(self, raw_text: str, *, spoken: bool = False) -> TurnResult:
+        """One conversation turn. `spoken=True` when the input came by voice and the reply will be
+        spoken: the model is asked for a short, list-free answer (less to synthesize and send)."""
         request_id = uuid4().hex
         started = time.perf_counter()
         default_lang = self.identity.languages.default
@@ -458,7 +482,8 @@ class FidoCore:
             request_id=request_id,
             system_instructions=with_tone(
                 self._system_instructions, self._tone(state.values, visual.operational_state)
-            ),
+            )
+            + (SPOKEN_TURN_RULE if spoken else ""),
             context=ContextBundle(
                 assistant_name=self.identity.name,
                 language=language,
@@ -692,6 +717,37 @@ class FidoCore:
         local = now.astimezone(self.timezone)
         day = datetime.combine(local.date(), dtime.min, tzinfo=self.timezone)
         return day, day.replace(day=1)
+
+    def budget_notice(self, language: Language) -> str | None:
+        """A one-time warning when spending crosses 80% or 95% of a cap (D38), else None.
+        Each (period, threshold) is announced once per local day/month, per process."""
+        now = self.clock.now()
+        local = now.astimezone(self.timezone)
+        keys = {"day": local.date().isoformat(), "month": local.strftime("%Y-%m")}
+        keys["calls"] = keys["day"]
+        fresh = []
+        for alert in budget_alerts(self.current_spend(now), self.limits):
+            key = (alert.period, keys[alert.period], alert.threshold)
+            if key not in self._budget_warned:
+                self._budget_warned.add(key)
+                fresh.append(alert)
+        if not fresh:
+            return None
+        alert = max(fresh, key=lambda a: (a.threshold, a.period == "month"))
+        log_event("budget.alert", period=alert.period, threshold=alert.threshold)
+        pct = min(100, round(100 * alert.used / alert.cap))
+        if alert.period == "calls":
+            used, cap = str(alert.used), str(alert.cap)
+            what = {"pt-BR": "das chamadas de hoje", "en-US": "of today's calls"}[language]
+        else:
+            used, cap = format_usd(alert.used), format_usd(alert.cap)
+            what = {
+                "day": {"pt-BR": "do orçamento de hoje", "en-US": "of today's budget"},
+                "month": {"pt-BR": "do orçamento do mês", "en-US": "of this month's budget"},
+            }[alert.period][language]
+        if language == "pt-BR":
+            return f"Aviso: já usei {pct}% {what} ({used} de {cap})."
+        return f"Heads-up: I've used {pct}% {what} ({used} of {cap})."
 
     def current_spend(self, now: datetime | None = None) -> Spend:
         day_start, month_start = self._period_starts(now or self.clock.now())

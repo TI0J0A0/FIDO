@@ -12,17 +12,23 @@
 
 typedef struct {
     int http_status;
-    uint8_t *audio;        // reply WAV in PSRAM (caller frees with free()), or NULL
-    size_t audio_len;
-    char expression[16];   // from X-Fido-Expression
-    char state[16];        // from X-Fido-State
+    size_t audio_len;      // reply bytes received (WAV, streamed to the sink)
+    char expression[16];   // X-Fido-Expression
+    char state[16];        // X-Fido-State
+    char command[16];      // X-Fido-Command: volume_up, volume_down, sleep, wake (D36), or ""
+    char timing[48];       // X-Fido-Timing: server stage times
 } gateway_reply_t;
+
+/* Receives the reply body (a WAV) chunk by chunk as it arrives, so playback can start early. */
+typedef void (*net_audio_sink_t)(const uint8_t *data, size_t len, void *ctx);
 
 bool net_configured(void);
 esp_err_t net_start(void);
 bool net_connected(void);
-/* POST a WAV to /v1/voice and collect the reply. Blocks (a voice turn takes seconds). */
-esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *out);
+/* POST a WAV to /v1/voice over a persistent connection; the reply streams into `sink`.
+   Blocks for the whole turn. */
+esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *out,
+                         net_audio_sink_t sink, void *sink_ctx);
 /* POST one device event JSON to /v1/events (best effort, short timeout). */
 esp_err_t net_post_event(const char *json);
 /* Once connected, GET /v1/health and log whether the gateway answers (diagnostics). */

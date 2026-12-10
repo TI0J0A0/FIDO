@@ -35,3 +35,7 @@ void face_set_activity(face_activity_t activity);
 void face_set_voice_level(float level);  // 0..1, while speaking
 /* Expression decided by the Core (neutral, happy, curious, calm, tired). Unknown = neutral. */
 void face_set_expression(const char *expression);
+/* Sleeping (voice command "vai dormir", D36): eye nearly closed and dim, no blinks or glances,
+   ears down, chest dark, a "z". Voice activities still show over it. */
+void face_set_sleeping(bool sleeping);
+bool face_is_sleeping(void);

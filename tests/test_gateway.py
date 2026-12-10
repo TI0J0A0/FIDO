@@ -145,3 +145,43 @@ def test_reply_audio_is_converted_for_the_board() -> None:
     with wave.open(io.BytesIO(out)) as w:
         assert (w.getnchannels(), w.getframerate()) == (1, 16_000)
         assert abs(w.getnframes() - 16_000 * 16_000 // 24_000) <= 1
+
+
+def test_adpcm_round_trip_keeps_speech_close() -> None:
+    import array
+    import math
+
+    from fido.gateway import adpcm
+
+    pcm = array.array(
+        "h", (int(8000 * math.sin(2 * math.pi * 220 * i / 16000)) for i in range(16000))
+    ).tobytes()
+    packed = adpcm.encode(pcm)
+    assert len(packed) == len(pcm) // 4  # 4 bits per sample
+    back = array.array("h", adpcm.decode(packed, 16000))
+    orig = array.array("h", pcm)
+    err = sum((a - b) ** 2 for a, b in zip(orig, back, strict=True)) / len(orig)
+    power = sum(a * a for a in orig) / len(orig)
+    assert 10 * math.log10(power / err) > 20  # > 20 dB SNR on a tone
+
+
+def test_voice_accepts_and_returns_adpcm(gw: Gateway) -> None:
+    import io
+    import wave
+
+    from fido.gateway import adpcm
+
+    with wave.open(io.BytesIO(CLIP.wav)) as w:
+        pcm = w.readframes(w.getnframes())
+    reply = gw.handle(
+        "POST",
+        "/v1/voice",
+        AUTH,
+        adpcm.encode(pcm),
+        content_type=adpcm.MIME,
+        accept=adpcm.MIME,
+    )
+    assert reply.status == 200 and reply.content_type == adpcm.MIME
+    assert reply.body[:4] != b"RIFF" and len(reply.body) > 100
+    wav_reply = gw.handle("POST", "/v1/voice", AUTH, CLIP.wav)
+    assert wav_reply.body[:4] == b"RIFF"  # clients that do not ask still get WAV

@@ -52,7 +52,7 @@ menu "FIDO device"
     config FIDO_MIC_GAIN_DB
         int "Microphone gain (dB)"
         range 0 37
-        default 30
+        default 27
         help
             The arrival test found speech quiet at 24 dB (about 4% of full scale).
 

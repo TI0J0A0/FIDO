@@ -117,6 +117,22 @@ static Wi-Fi RX buffers. After Wi-Fi and audio, ~160 KB internal RAM stays free;
   while the serial port was opened). Watch for it.
 - Battery-powered voice turns, and behaviour when Wi-Fi drops mid-turn.
 
+## Slice 3: voice commands and lower latency (2026-12-10)
+
+- **Commands (D36):** the gateway answers `X-Fido-Command` with an empty body. `volume_up/down` change
+  the codec volume by 10 (10-100) and store it in NVS (`fido/volume`); `sleep` dims the screen to 12,
+  closes the eye, darkens the chest and shows "z"; `wake` (voice or a tap) restores it and posts
+  `device.woke`. Each plays a short triangle-wave chime (two or three 110 ms notes).
+- **Persistent connection:** one `esp_http_client` handle for voice turns; the second turn connected in
+  2 ms instead of ~2.1 s. A stale connection is detected before any reply byte and retried once.
+- **Streamed playback:** the reply is decoded and written to the speaker chunk by chunk; WAV replies
+  (header parsed incrementally) still work.
+- **ADPCM (D37):** `adpcm.c`, identical to the gateway's Python codec. Upload of 5 s of speech dropped
+  from up to 2 s to 0.3 s; the reply streams in real time.
+- **TCP windows** 16 KB (send and receive), receive mailbox 32, buffers in PSRAM.
+- **Mic gain 27 dB:** 30 dB still clipped (peak 32767) when speaking close.
+- Logs per turn: `turn timing (ms): connect, upload, server, stream | stt= reply= tts=`.
+
 ## Next slices
 
 1. Battery arrives: verify charging/low-battery looks, percent accuracy, and voice on battery.

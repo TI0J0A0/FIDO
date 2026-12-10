@@ -225,6 +225,9 @@ def apply_effect(
         case EventType.DEVICE_IDLE:
             return state.model_copy(update={"resting": True}), "idle: resting, no live AI session"
 
+        case EventType.DEVICE_WOKE:
+            return state.model_copy(update={"resting": False}), "woke up: no longer resting"
+
         case EventType.TIME_TICK:
             return state, "time tick"
 

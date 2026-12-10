@@ -61,6 +61,7 @@ static struct {
     face_activity_t activity;
     float voice_level;
     int expression;       // 0 neutral, 1 happy, 2 curious, 3 calm, 4 tired
+    bool sleeping;
     face_touch_cb_t on_touch;
 } F;
 
@@ -180,6 +181,11 @@ static void tick(lv_timer_t *timer)
     default:
         break;
     }
+    bool asleep = F.sleeping && F.activity == FACE_ACTIVITY_NONE;
+    if (asleep) {
+        target.lid = 0.9f; target.cheek = 0; target.eye_opa = 0.45f; target.glow_speed = 0.08f;
+        F.look_tx = 0; F.look_ty = 6;
+    }
     if (F.pat_t > 0) {
         F.pat_t -= dt;
         target.cheek = fmaxf(target.cheek, 0.55f);
@@ -202,7 +208,7 @@ static void tick(lv_timer_t *timer)
 
     // Blinks: quick close/open every few seconds.
     float blink = 0;
-    if (F.t >= F.next_blink) {
+    if (F.t >= F.next_blink && !asleep) {
         F.blink_t = 0.26f;
         F.next_blink = F.t + frand(2.5f, 6.0f);
     }
@@ -243,7 +249,7 @@ static void tick(lv_timer_t *timer)
         float y = 8;
         if (F.activity == FACE_LISTENING) {
             y -= 12;
-        } else if (F.pat_t > 0 || F.state == FACE_LOW_BATTERY) {
+        } else if (asleep || F.pat_t > 0 || F.state == FACE_LOW_BATTERY) {
             y += 12;
         } else if (fmodf(F.t + i * 3.1f, i ? 8.3f : 6.7f) < 0.35f) {
             y -= 10;
@@ -255,7 +261,9 @@ static void tick(lv_timer_t *timer)
     for (int i = 0; i < N_SEGS; i++) {
         uint32_t color = C_TEAL;
         lv_opa_t opa = LV_OPA_20;
-        if (F.activity == FACE_LISTENING) {
+        if (asleep) {
+            opa = 0;  // dark chest while sleeping
+        } else if (F.activity == FACE_LISTENING) {
             opa = LV_OPA_COVER;
         } else if (F.activity == FACE_THINKING) {
             float d = fabsf(fmodf(F.t * 5.0f, N_SEGS + 2) - 1 - i);
@@ -378,7 +386,8 @@ void face_set_state(face_state_t state)
         lv_obj_set_style_shadow_color(F.eye, lv_color_hex(C_AMBER), 0);
         return;
     default:
-        lv_label_set_text(F.icon, "");
+        lv_label_set_text(F.icon, F.sleeping ? "z" : "");
+        lv_obj_set_style_text_color(F.icon, lv_color_hex(C_TEAL), 0);
         lv_obj_set_style_bg_color(F.eye, lv_color_hex(C_TEAL), 0);
         break;
     }
@@ -411,4 +420,15 @@ void face_set_expression(const char *expression)
             F.expression = i;
         }
     }
+}
+
+void face_set_sleeping(bool sleeping)
+{
+    F.sleeping = sleeping;
+    face_set_state(F.state);  // power icon wins; otherwise "z" while sleeping
+}
+
+bool face_is_sleeping(void)
+{
+    return F.sleeping;
 }

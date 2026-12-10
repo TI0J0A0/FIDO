@@ -132,6 +132,34 @@ class Decision(Frozen):
     estimate: Estimate | None = None
 
 
+# Warn the owner when a cap is close (D38). Fractions of the daily/monthly money caps and of the
+# daily call cap. Each threshold is announced once per period.
+ALERT_THRESHOLDS = (0.8, 0.95)
+
+
+class BudgetAlert(Frozen):
+    period: Literal["day", "month", "calls"]
+    threshold: float
+    used: int  # micro-USD, or calls for "calls"
+    cap: int
+
+
+def budget_alerts(
+    spend: Spend, limits: BudgetLimits, thresholds: tuple[float, ...] = ALERT_THRESHOLDS
+) -> list[BudgetAlert]:
+    """The highest threshold reached for each cap (pure: the caller remembers what it announced)."""
+    out: list[BudgetAlert] = []
+    for period, used, cap in (
+        ("day", spend.today_micro, limits.daily_micro),
+        ("month", spend.month_micro, limits.monthly_micro),
+        ("calls", spend.calls_today, limits.max_calls_per_day),
+    ):
+        reached = [t for t in thresholds if cap > 0 and used >= t * cap]
+        if reached:
+            out.append(BudgetAlert(period=period, threshold=max(reached), used=used, cap=cap))
+    return out
+
+
 def estimate_input_tokens(request: ProviderRequest, rendered_context_chars: int) -> int:
     chars = (
         len(request.system_instructions)

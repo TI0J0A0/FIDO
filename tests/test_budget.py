@@ -355,3 +355,19 @@ def test_budget_config_must_nest() -> None:
         load_config(env={"FIDO_BUDGET_DAILY_USD": "20", "FIDO_BUDGET_MONTHLY_USD": "10"})
     cfg = load_config(env={"FIDO_BUDGET_MONTHLY_USD": "5", "FIDO_MAX_OUTPUT_TOKENS": "512"})
     assert cfg.budget_monthly_usd == 5 and cfg.max_output_tokens == 512
+
+
+def test_budget_alerts_pick_highest_threshold_per_cap() -> None:
+    from fido.policy.budget import BudgetLimits, Spend, budget_alerts
+
+    limits = BudgetLimits(
+        per_request_micro=50_000,
+        daily_micro=500_000,
+        monthly_micro=10_000_000,
+        max_calls_per_day=100,
+    )
+    assert budget_alerts(Spend(today_micro=100_000, month_micro=0, calls_today=1), limits) == []
+    alerts = budget_alerts(
+        Spend(today_micro=480_000, month_micro=8_100_000, calls_today=10), limits
+    )
+    assert {(a.period, a.threshold) for a in alerts} == {("day", 0.95), ("month", 0.8)}

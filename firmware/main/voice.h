@@ -9,3 +9,5 @@
 #include "esp_err.h"
 
 esp_err_t voice_start(void);
+/* Wake from sleep (e.g. a tap on the screen). Safe to call from an LVGL callback. */
+void voice_request_wake(void);

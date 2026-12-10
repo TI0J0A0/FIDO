@@ -30,6 +30,7 @@ import array
 import hmac
 import io
 import json
+import time
 import wave
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -39,9 +40,11 @@ from urllib.parse import quote
 from pydantic import ValidationError
 
 from fido.core.agent import FidoCore
+from fido.core.commands import CommandMatch, match_command
 from fido.core.contracts import AudioClip, Language
 from fido.core.events import EventSource, EventType, new_event
 from fido.core.personality import InvalidEventError
+from fido.gateway import adpcm
 from fido.observability import log_event
 from fido.voice.speech import say_to_wav, speakable
 
@@ -50,6 +53,8 @@ DEVICE_EVENTS = {
     EventType.DEVICE_BATTERY_UPDATED.value,
     EventType.DEVICE_CHARGING_STARTED.value,
     EventType.DEVICE_CHARGING_STOPPED.value,
+    EventType.DEVICE_IDLE.value,  # sleeping (D36)
+    EventType.DEVICE_WOKE.value,  # woken by a tap on the screen
 }
 
 
@@ -70,6 +75,17 @@ def error(status: int, code: str, message: str = "") -> Reply:
 
 
 DEVICE_RATE = 16_000  # the board runs mic and speaker together at 16 kHz (shared I2S bus)
+
+
+def pcm_wav(pcm: bytes, rate: int) -> bytes:
+    """Wrap 16-bit mono PCM in a WAV header."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
 
 
 def to_device_wav(wav: bytes, rate: int = DEVICE_RATE) -> bytes:
@@ -132,14 +148,23 @@ class Gateway:
             return False
         return hmac.compare_digest(header[7:].strip().encode("utf-8"), self._token)
 
-    def handle(self, method: str, path: str, auth: str | None, body: bytes) -> Reply:
+    def handle(
+        self,
+        method: str,
+        path: str,
+        auth: str | None,
+        body: bytes,
+        *,
+        content_type: str | None = None,
+        accept: str | None = None,
+    ) -> Reply:
         if method == "GET" and path == "/v1/health":
             return json_reply(200, {"ok": True})
         if not self.authorized(auth):
             log_event("gateway.unauthorized", path=path)
             return error(401, "unauthorized")
         if method == "POST" and path == "/v1/voice":
-            return self.voice(body)
+            return self.voice(body, content_type=content_type, accept=accept)
         if method == "POST" and path == "/v1/events":
             return self.event(body)
         if method == "GET" and path == "/v1/visual":
@@ -152,12 +177,20 @@ class Gateway:
 
     # ------------------------------------------------------------------ voice
 
-    def voice(self, body: bytes) -> Reply:
+    def voice(
+        self, body: bytes, *, content_type: str | None = None, accept: str | None = None
+    ) -> Reply:
+        """Body: WAV, or IMA ADPCM (16 kHz mono) when Content-Type is audio/x-fido-adpcm. The reply
+        is ADPCM when the client accepts it (4x fewer bytes over slow links, D37), else WAV."""
         try:
+            if (content_type or "").startswith(adpcm.MIME):
+                body = pcm_wav(adpcm.decode(body), DEVICE_RATE)
             clip = clip_from_wav(body)
         except (wave.Error, EOFError, ValueError, ValidationError) as exc:
             return error(400, "bad_audio", str(exc)[:200])
+        t0 = time.perf_counter()
         transcript = self.core.transcribe(clip)
+        t1 = time.perf_counter()
         if not transcript.ok:
             status = (
                 429
@@ -167,25 +200,59 @@ class Gateway:
             return error(
                 status, transcript.error_code or "transcription_failed", transcript.message
             )
-        result = self.core.handle_user_input(transcript.text)
-        audio = self.speech(result.reply, result.language)
+        command = match_command(transcript.text, transcript.language)
+        if command is not None:
+            return self._command_reply(command, transcript.text, (t1 - t0) * 1000)
+        result = self.core.handle_user_input(transcript.text, spoken=True)
+        t2 = time.perf_counter()
+        notice = self.core.budget_notice(result.language)  # spoken after the reply (D38)
+        spoken_text = f"{result.reply} {notice}" if notice else result.reply
+        audio = self.speech(spoken_text, result.language)
+        t3 = time.perf_counter()
         if audio is None:
             return error(502, "tts_failed", "reply was produced but could not be spoken")
         try:
             audio = to_device_wav(audio)
         except (wave.Error, EOFError, ValueError):
             return error(502, "tts_failed", "reply audio could not be converted")
+        # Stage times in ms: speech-to-text, reply (incl. tool rounds), text-to-speech.
+        ms = [round((b - a) * 1000) for a, b in ((t0, t1), (t1, t2), (t2, t3))]
+        timing = f"stt={ms[0]} reply={ms[1]} tts={ms[2]}"
         headers = {
             "X-Fido-Expression": str(result.expression),
             "X-Fido-State": str(result.operational_state),
             "X-Fido-Ok": "1" if result.ok else "0",
             "X-Fido-Transcript": quote(transcript.text[:300]),
             "X-Fido-Reply": quote(result.reply[:300]),
+            "X-Fido-Timing": timing,
         }
         log_event(
-            "gateway.voice", ok=result.ok, seconds=round(clip.seconds, 1), audio_bytes=len(audio)
+            "gateway.voice",
+            ok=result.ok,
+            seconds=round(clip.seconds, 1),
+            audio_bytes=len(audio),
+            timing_ms=timing,
         )
+        if adpcm.MIME in (accept or ""):
+            with wave.open(io.BytesIO(audio)) as w:
+                pcm = w.readframes(w.getnframes())
+            return Reply(200, adpcm.encode(pcm), adpcm.MIME, headers)
         return Reply(200, audio, "audio/wav", headers)
+
+    def _command_reply(self, command: CommandMatch, transcript: str, stt_ms: float) -> Reply:
+        """A device command: no model, no speech. The board acts and plays a chime (D36)."""
+        visual = self.core.apply_command(command)
+        headers = {
+            "X-Fido-Command": str(command.command),
+            "X-Fido-Expression": str(visual.expression),
+            "X-Fido-State": str(visual.operational_state),
+            "X-Fido-Ok": "1",
+            "X-Fido-Transcript": quote(transcript[:300]),
+            "X-Fido-Reply": quote(command.confirmation),
+            "X-Fido-Timing": f"stt={round(stt_ms)} reply=0 tts=0",
+        }
+        log_event("gateway.command", command=str(command.command), stt_ms=round(stt_ms))
+        return Reply(200, b"", "audio/wav", headers)
 
     def speech(self, text: str, language: Language) -> bytes | None:
         text = speakable(text)
@@ -251,7 +318,14 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             body = self.rfile.read(length) if length else b""
             path = self.path.split("?", 1)[0]
             try:
-                reply = gateway.handle(method, path, self.headers.get("Authorization"), body)
+                reply = gateway.handle(
+                    method,
+                    path,
+                    self.headers.get("Authorization"),
+                    body,
+                    content_type=self.headers.get("Content-Type"),
+                    accept=self.headers.get("Accept"),
+                )
             except Exception as exc:  # never crash the gateway on one bad request
                 log_event("gateway.error", error_type=type(exc).__name__)
                 reply = error(500, "internal_error")

@@ -62,6 +62,9 @@ static bool battery_changed(const power_reading_t *a, const power_reading_t *b)
 static void on_touch(const char *region)
 {
     device_events_touched(region, TOUCH_TAP);
+    if (face_is_sleeping()) {
+        voice_request_wake();  // a tap wakes FIDO, like the voice command "acorda"
+    }
 }
 
 static void power_task(void *arg)

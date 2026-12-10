@@ -127,6 +127,8 @@ uv sync --extra voice    # sounddevice, for the Mac's mic and speaker
 - **On the Mac:** `/talk` records until Enter (Ctrl-C cancels, max 15 s), transcribes with Gemini,
   replies, and speaks.
 - **On the board:** hold the side button, speak, release.
+- **Device commands** work instantly, without the model: "aumenta/abaixa o volume", "vai dormir",
+  "acorda" (or tap the screen to wake). See [docs/gateway.md](docs/gateway.md#voice-commands-d36).
 - **Speech output:** `FIDO_VOICE_TTS=say` (offline, default), `gemini` (more natural, voice Achird,
   budgeted, falls back to `say`), or `off`.
 
@@ -217,7 +219,7 @@ money, and every design decision recorded in [docs/decisions.md](docs/decisions.
 | Document | What it covers |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Components, the agent loop, personality engine |
-| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D35) and open issues |
+| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D38) and open issues |
 | [docs/providers.md](docs/providers.md) | Gemini setup, pricing, function calling, audio |
 | [docs/gateway.md](docs/gateway.md) | Device API, token, Tailscale Funnel |
 | [docs/firmware.md](docs/firmware.md) | Firmware decisions, measurements, lessons |

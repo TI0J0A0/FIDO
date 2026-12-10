@@ -17,6 +17,7 @@ from pathlib import Path
 from fido import MILESTONE, __version__
 from fido.config import ConfigError, load_config
 from fido.core.agent import FidoCore
+from fido.core.commands import match_command
 from fido.core.contracts import AudioClip, TurnResult
 from fido.core.identity import IdentityError
 from fido.core.interests import Interest
@@ -173,14 +174,17 @@ class CommandLoop:
 
     # ------------------------------------------------------------------ handlers
 
-    def _chat(self, text: str) -> TurnResult:
-        result = self.core.handle_user_input(text)
+    def _chat(self, text: str, *, spoken: bool = False) -> TurnResult:
+        result = self.core.handle_user_input(text, spoken=spoken)
         name = self.core.identity.name
         tag = f"{result.expression} | {result.operational_state}"
         if result.ok:
             self.out(f"{name} [{tag}]: {result.reply}")
         else:
             self.out(f"{name} [{tag}] ({result.error_code}): {result.reply}")
+        notice = self.core.budget_notice(result.language)
+        if notice:
+            self.out(f"[budget] {notice}")
         return result
 
     # ------------------------------------------------------------------ voice (M3)
@@ -256,7 +260,13 @@ class CommandLoop:
             return
         mark = " [simulated transcript]" if transcript.simulated else ""
         self.out(f"you (voice){mark}> {transcript.text}")
-        result = self._chat(transcript.text)
+        command = match_command(transcript.text, transcript.language)
+        if command is not None:  # sleep/wake change the Core's state; volume is a board thing
+            visual = self.core.apply_command(command)
+            self.out(f"[command] {command.command}: {command.confirmation}")
+            self.out(f"  visual -> {visual.operational_state} / {visual.expression}")
+            return
+        result = self._chat(transcript.text, spoken=True)
         try:
             self._speaker_or_silent().speak(result.reply, result.language)
         except KeyboardInterrupt:

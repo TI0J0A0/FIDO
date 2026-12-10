@@ -29,8 +29,14 @@ Model: **`gemini-3.5-flash-lite`**, the cheapest stable Flash-Lite model.
 
 ## Using it
 
-The owner chose the **free tier** to start (D23). The budget still records a *shadow cost* at
-paid rates.
+The owner started on the **free tier** (D23) and moved to the **paid tier** on 2026-12-10 (prepaid
+$10 credit; run with `FIDO_GEMINI_TIER=paid`). On the paid tier Google does not use the content to
+improve its products, and the budget's costs are real charges.
+
+**Budget warnings (D38).** When spending reaches 80% and again 95% of the daily or monthly cap (or of
+the daily call cap), FIDO says so once per period: printed as `[budget] ...` in the terminal and
+spoken after the reply on the board ("Aviso: já usei 85% do orçamento de hoje ($0.43 de $0.50).").
+The app-side caps still block calls at 100%; also set a limit in the Google console.
 
 1. Create a key in Google AI Studio and restrict it to the Gemini API.
 2. Store it in the macOS Keychain. This prompts for the key without echoing it or saving it to history:
@@ -98,8 +104,10 @@ entry in `config/pricing.json`, otherwise calls are refused), `FIDO_GEMINI_THINK
 - **Free-tier quota is small.** On 2026-12-10, after a day of board testing, every TTS call returned
   HTTP 429 ("exceeded your current quota"). FIDO then falls back to macOS `say`, on the Mac and for
   the board alike (less natural voice, no failure). Plan for the paid tier if the board talks a lot.
-- **Speaking style (D35, `FIDO_VOICE_STYLE`, off by default).** The Core can prefix the text with a
-  mood-based direction ("Fale com alegria e energia: ..."). Not verified yet: with the prefix the audio
-  got ~1.8x longer (2.8 s -> 5.1 s for the same sentence), which matches the prefix being *read aloud*.
-  Re-test by transcribing the TTS audio back before enabling it.
+- **Speaking style (D35, `FIDO_VOICE_STYLE`, off by default).** Verified 2026-12-10 by transcribing
+  the TTS audio back: a text prefix is **read aloud** ("Fale com alegria e energia, num tom caloroso.
+  Que legal! ..."), in Portuguese and English, and `systemInstruction` is refused ("Developer
+  instruction is not enabled for this model"). Keep it off. The current docs describe a
+  `speech_metadata` style annotation and inline tags such as `<laugh>` for the newer Interactions
+  API; adopting that is a separate change.
 
