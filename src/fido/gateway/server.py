@@ -22,6 +22,10 @@ Endpoints:
                    4xx/5xx -> JSON {"error": code, "message": ...}
   POST /v1/events  body: one device event JSON (the firmware's FIDO_EVT object)
   GET  /v1/visual  -> {"operational_state", "expression"}
+  GET  /v1/sync     -> {"epoch", "utc_offset"} (the board's clock and time-of-day sky, D39)
+  POST /v1/reminder body {"id": n} -> spoken reminder of a finished timer (D39)
+  POST /v1/topic    body {"reason": "pet" | "wake"} -> FIDO speaks first, or 204 (D39)
+All audio replies are ADPCM when the request has Accept: audio/x-fido-adpcm (D37).
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from urllib.parse import quote
 from pydantic import ValidationError
 
 from fido.core.agent import FidoCore
-from fido.core.commands import CommandMatch, match_command
+from fido.core.commands import CommandMatch, DeviceCommand, match_command
 from fido.core.contracts import AudioClip, Language
 from fido.core.events import EventSource, EventType, new_event
 from fido.core.personality import InvalidEventError
@@ -55,6 +59,7 @@ DEVICE_EVENTS = {
     EventType.DEVICE_CHARGING_STOPPED.value,
     EventType.DEVICE_IDLE.value,  # sleeping (D36)
     EventType.DEVICE_WOKE.value,  # woken by a tap on the screen
+    EventType.DEVICE_PETTED.value,  # stroke on the head (mood/familiarity, with a cooldown)
 }
 
 
@@ -75,6 +80,15 @@ def error(status: int, code: str, message: str = "") -> Reply:
 
 
 DEVICE_RATE = 16_000  # the board runs mic and speaker together at 16 kHz (shared I2S bus)
+
+
+def audio_reply(wav: bytes, headers: dict[str, str], accept: str | None) -> Reply:
+    """16 kHz WAV reply, sent as ADPCM when the client accepts it (D37)."""
+    if adpcm.MIME in (accept or ""):
+        with wave.open(io.BytesIO(wav)) as w:
+            pcm = w.readframes(w.getnframes())
+        return Reply(200, adpcm.encode(pcm), adpcm.MIME, headers)
+    return Reply(200, wav, "audio/wav", headers)
 
 
 def pcm_wav(pcm: bytes, rate: int) -> bytes:
@@ -142,6 +156,10 @@ class Gateway:
         self.core = core
         self._token = token.encode("utf-8")
         self._local_tts = local_tts
+        # Reminder texts by timer id (D39): the board counts down and asks for the text at the end.
+        # In memory only; after a gateway restart the board gets a generic "timer done".
+        self._reminders: dict[int, tuple[str, Language]] = {}
+        self._next_timer_id = 1
 
     def authorized(self, header: str | None) -> bool:
         if not header or not header.startswith("Bearer "):
@@ -167,6 +185,12 @@ class Gateway:
             return self.voice(body, content_type=content_type, accept=accept)
         if method == "POST" and path == "/v1/events":
             return self.event(body)
+        if method == "GET" and path == "/v1/sync":
+            return self.sync()
+        if method == "POST" and path == "/v1/reminder":
+            return self.reminder(body, accept=accept)
+        if method == "POST" and path == "/v1/topic":
+            return self.topic(body, accept=accept)
         if method == "GET" and path == "/v1/visual":
             v = self.core.snapshot().visual
             return json_reply(
@@ -202,7 +226,7 @@ class Gateway:
             )
         command = match_command(transcript.text, transcript.language)
         if command is not None:
-            return self._command_reply(command, transcript.text, (t1 - t0) * 1000)
+            return self._command_reply(command, transcript.text, (t1 - t0) * 1000, accept)
         result = self.core.handle_user_input(transcript.text, spoken=True)
         t2 = time.perf_counter()
         notice = self.core.budget_notice(result.language)  # spoken after the reply (D38)
@@ -233,15 +257,23 @@ class Gateway:
             audio_bytes=len(audio),
             timing_ms=timing,
         )
-        if adpcm.MIME in (accept or ""):
-            with wave.open(io.BytesIO(audio)) as w:
-                pcm = w.readframes(w.getnframes())
-            return Reply(200, adpcm.encode(pcm), adpcm.MIME, headers)
-        return Reply(200, audio, "audio/wav", headers)
+        return audio_reply(audio, headers, accept)
 
-    def _command_reply(self, command: CommandMatch, transcript: str, stt_ms: float) -> Reply:
-        """A device command: no model, no speech. The board acts and plays a chime (D36)."""
+    def _command_reply(
+        self, command: CommandMatch, transcript: str, stt_ms: float, accept: str | None = None
+    ) -> Reply:
+        """A device command: no model. The board acts and plays a chime (D36). A timer also gets a
+        spoken confirmation, so the owner hears what FIDO understood (D39)."""
         visual = self.core.apply_command(command)
+        language = self.core.identity.languages.default
+        extra: dict[str, str] = {}
+        audio: bytes | None = None
+        if command.command is DeviceCommand.TIMER and command.seconds and command.reminder:
+            timer_id = self._next_timer_id
+            self._next_timer_id += 1
+            self._reminders[timer_id] = (command.reminder, language)
+            extra["X-Fido-Timer"] = f"{timer_id},{command.seconds}"
+            audio = self._device_speech(command.confirmation, language)
         headers = {
             "X-Fido-Command": str(command.command),
             "X-Fido-Expression": str(visual.expression),
@@ -250,9 +282,80 @@ class Gateway:
             "X-Fido-Transcript": quote(transcript[:300]),
             "X-Fido-Reply": quote(command.confirmation),
             "X-Fido-Timing": f"stt={round(stt_ms)} reply=0 tts=0",
+            **extra,
         }
         log_event("gateway.command", command=str(command.command), stt_ms=round(stt_ms))
-        return Reply(200, b"", "audio/wav", headers)
+        if audio is None:
+            return Reply(200, b"", "audio/wav", headers)
+        return audio_reply(audio, headers, accept)
+
+    def _device_speech(self, text: str, language: Language) -> bytes | None:
+        """Text -> 16 kHz mono WAV for the board, or None."""
+        spoken = self.speech(text, language)
+        if spoken is None:
+            return None
+        try:
+            return to_device_wav(spoken)
+        except (wave.Error, EOFError, ValueError):
+            return None
+
+    # ------------------------------------------------------------------ board extras (D39)
+
+    def sync(self) -> Reply:
+        """Clock for the board: Unix time and the owner's UTC offset (time-of-day sky, clock)."""
+        now = self.core.clock.now()
+        offset = now.astimezone(self.core.timezone).utcoffset()
+        return json_reply(
+            200,
+            {
+                "epoch": int(now.timestamp()),
+                "utc_offset": int(offset.total_seconds() if offset else 0),
+            },
+        )
+
+    def reminder(self, body: bytes, *, accept: str | None = None) -> Reply:
+        """Speak the reminder of a finished timer: body {"id": n}."""
+        try:
+            timer_id = int(json.loads(body.decode("utf-8") or "{}").get("id", 0))
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, AttributeError):
+            return error(400, "bad_request", 'expected {"id": <timer id>}')
+        language = self.core.identity.languages.default
+        text, language = self._reminders.pop(
+            timer_id,
+            (
+                "Ei! Seu timer acabou!" if language == "pt-BR" else "Hey! Your timer is done!",
+                language,
+            ),
+        )
+        audio = self._device_speech(text, language)
+        if audio is None:
+            return error(502, "tts_failed", "reminder could not be spoken")
+        log_event("gateway.reminder", timer_id=timer_id)
+        return audio_reply(audio, {"X-Fido-Reply": quote(text)}, accept)
+
+    def topic(self, body: bytes, *, accept: str | None = None) -> Reply:
+        """FIDO speaks first (D39): body {"reason": "pet" | "wake"}. 204 when it is not the
+        moment (rate limit, resting, quiet hours); nothing is spent then."""
+        try:
+            reason = str(json.loads(body.decode("utf-8") or "{}").get("reason", ""))
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+            return error(400, "bad_request", 'expected {"reason": "pet" | "wake"}')
+        result = self.core.start_topic(reason)
+        if result is None or not result.ok:
+            return Reply(204, b"", "text/plain")
+        notice = self.core.budget_notice(result.language)
+        audio = self._device_speech(
+            f"{result.reply} {notice}" if notice else result.reply, result.language
+        )
+        if audio is None:
+            return Reply(204, b"", "text/plain")
+        headers = {
+            "X-Fido-Expression": str(result.expression),
+            "X-Fido-State": str(result.operational_state),
+            "X-Fido-Ok": "1",
+            "X-Fido-Reply": quote(result.reply[:300]),
+        }
+        return audio_reply(audio, headers, accept)
 
     def speech(self, text: str, language: Language) -> bytes | None:
         text = speakable(text)

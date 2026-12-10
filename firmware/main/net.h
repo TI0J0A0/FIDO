@@ -17,6 +17,7 @@ typedef struct {
     char state[16];        // X-Fido-State
     char command[16];      // X-Fido-Command: volume_up, volume_down, sleep, wake (D36), or ""
     char timing[48];       // X-Fido-Timing: server stage times
+    char timer[24];        // X-Fido-Timer: "<id>,<seconds>" for the timer command (D39)
 } gateway_reply_t;
 
 /* Receives the reply body (a WAV) chunk by chunk as it arrives, so playback can start early. */
@@ -29,6 +30,13 @@ bool net_connected(void);
    Blocks for the whole turn. */
 esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *out,
                          net_audio_sink_t sink, void *sink_ctx);
+/* POST any body to a gateway path over the same persistent connection and stream the audio reply
+   (ADPCM) into `sink`. HTTP 204 means "nothing to say" (out->http_status == 204). */
+esp_err_t net_audio_post(const char *path, const uint8_t *body, size_t len,
+                         const char *content_type, gateway_reply_t *out, net_audio_sink_t sink,
+                         void *sink_ctx);
+/* GET /v1/sync: Unix time and the owner's UTC offset in seconds (D39). */
+esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset);
 /* POST one device event JSON to /v1/events (best effort, short timeout). */
 esp_err_t net_post_event(const char *json);
 /* Once connected, GET /v1/health and log whether the gateway answers (diagnostics). */

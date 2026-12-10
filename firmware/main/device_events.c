@@ -63,10 +63,9 @@ void device_events_charging(bool started)
     end();
 }
 
-void device_events_touched(const char *region, touch_gesture_t gesture)
+void device_events_touched(const char *region, const char *gesture)
 {
-    (void)gesture;  // only taps for now
     begin("device.touched");
-    printf(",\"payload\":{\"region\":\"%s\",\"gesture\":\"tap\"}", region);
+    printf(",\"payload\":{\"region\":\"%s\",\"gesture\":\"%s\"}", region, gesture);
     end();
 }

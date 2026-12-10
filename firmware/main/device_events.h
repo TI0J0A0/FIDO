@@ -13,11 +13,7 @@
 
 #include "power.h"
 
-typedef enum {
-    TOUCH_TAP = 0,
-} touch_gesture_t;
-
 void device_events_battery(const power_reading_t *r);
 void device_events_charging(bool started);
 /* Proposed event, not in the Core contract yet (avatar/README.md, "Next step for the Core"). */
-void device_events_touched(const char *region, touch_gesture_t gesture);
+void device_events_touched(const char *region, const char *gesture);

@@ -33,6 +33,25 @@ as "fido", "por favor", "pode" removed first). A match skips the model and speec
 Questions that merely contain the words ("como aumentar o volume da TV?") still go to the model.
 `/talk` on the Mac applies sleep/wake too.
 
+## Timers, reminders, topics and clock (D39)
+
+| Method | Path | Body | Reply |
+|---|---|---|---|
+| GET | `/v1/sync` | - | `{"epoch", "utc_offset"}`: the board's clock (sky, status panel, night nap) |
+| POST | `/v1/reminder` | `{"id": n}` | Spoken reminder for timer `n` (each id once; unknown id -> generic "timer done") |
+| POST | `/v1/topic` | `{"reason": "pet" or "wake"}` | FIDO speaks first, or **204** when it is not the moment |
+
+- **Timers** are voice commands (no model): "me lembra em 10 minutos de tirar o bolo", "daqui a meia
+  hora me avisa pra ligar pra minha mãe", "timer de 5 minutos", "remind me in 20 minutes to call my
+  mom", "cancela o timer". Durations 5 s to 24 h, digits or words ("vinte e cinco minutos"). The reply
+  carries `X-Fido-Command: timer`, `X-Fido-Timer: <id>,<seconds>` and a spoken confirmation; "minha"
+  becomes "sua" when FIDO repeats it. Reminder texts live in the gateway's memory (lost on restart).
+- **Topics:** after a pet or a wake-up the board asks; the Core answers at most every
+  `FIDO_TOPIC_MIN_MINUTES` (20), never while resting, and never after a pet between 23:00 and 07:00.
+  The model gets trusted instructions to bring a fact about an interest or a caring follow-up, in one
+  or two sentences ending with a question, without tools. A 204 costs nothing.
+- **Petting:** the board posts `device.petted`: mood +3, familiarity +0.5, 10 min cooldown.
+
 ## Audio format and latency (D37)
 
 The link (phone hotspot + Funnel) measured ~25 KB/s, below raw 16 kHz 16-bit audio (32 KB/s), so

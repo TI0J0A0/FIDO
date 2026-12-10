@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "face.h"
+#include "fido_clock.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "net.h"
@@ -59,12 +60,10 @@ static bool battery_changed(const power_reading_t *a, const power_reading_t *b)
            a->charging != b->charging || a->level_percent != b->level_percent;
 }
 
-static void on_touch(const char *region)
+static void on_touch(const char *region, const char *gesture)
 {
-    device_events_touched(region, TOUCH_TAP);
-    if (face_is_sleeping()) {
-        voice_request_wake();  // a tap wakes FIDO, like the voice command "acorda"
-    }
+    device_events_touched(region, gesture);
+    voice_on_touch(region, gesture);  // wake on touch, petting, topics (D39); flags only
 }
 
 static void power_task(void *arg)
@@ -86,11 +85,12 @@ static void power_task(void *arg)
                 device_events_battery(&r);
                 since_report = 0;
             }
+            display_lock();
             if (!have_last || local_look(&r) != local_look(&last)) {
-                display_lock();
                 face_set_state(local_look(&r));
-                bsp_display_unlock();
             }
+            face_set_battery(r.level_percent, r.charging);  // shown in the status panel
+            bsp_display_unlock();
             last = r;
             have_last = true;
         } else {
@@ -116,6 +116,7 @@ void app_main(void)
     if (net_start() == ESP_OK) {
         log_internal_ram("after Wi-Fi");
         net_probe_gateway();
+        fido_clock_start();  // local time from the gateway: sky, clock, night nap (D39)
         voice_start();
         log_internal_ram("after audio");
     }

@@ -134,6 +134,8 @@ static esp_err_t on_http(esp_http_client_event_t *e)
             strlcpy(ctx->out->command, e->header_value, sizeof ctx->out->command);
         } else if (strcasecmp(e->header_key, "X-Fido-Timing") == 0) {
             strlcpy(ctx->out->timing, e->header_value, sizeof ctx->out->timing);
+        } else if (strcasecmp(e->header_key, "X-Fido-Timer") == 0) {
+            strlcpy(ctx->out->timer, e->header_value, sizeof ctx->out->timer);
         }
     }
     return ESP_OK;
@@ -185,8 +187,7 @@ static esp_http_client_handle_t voice_client(void)
     if (!s_voice) {
         s_voice = client_for("/v1/voice", 60000, NULL);
         if (s_voice) {
-            // ADPCM both ways (D37): 4x fewer bytes than WAV over the hotspot + Funnel link.
-            esp_http_client_set_header(s_voice, "Content-Type", "audio/x-fido-adpcm");
+            // ADPCM replies (D37): 4x fewer bytes than WAV over the hotspot + Funnel link.
             esp_http_client_set_header(s_voice, "Accept", "audio/x-fido-adpcm");
         }
     }
@@ -200,8 +201,9 @@ static int64_t ms_now(void)
 
 /* Returns ESP_ERR_INVALID_RESPONSE when the connection failed before any reply byte arrived
    (safe to retry), another error after that. */
-static esp_err_t voice_attempt(const uint8_t *wav, size_t wav_len, gateway_reply_t *out,
-                               net_audio_sink_t sink, void *sink_ctx)
+static esp_err_t voice_attempt(const char *path, const char *content_type, const uint8_t *wav,
+                               size_t wav_len, gateway_reply_t *out, net_audio_sink_t sink,
+                               void *sink_ctx)
 {
     static uint8_t buf[4096];
     http_ctx_t ctx = {.out = out};
@@ -209,6 +211,11 @@ static esp_err_t voice_attempt(const uint8_t *wav, size_t wav_len, gateway_reply
     if (!c) {
         return ESP_ERR_NO_MEM;
     }
+    char url[160];
+    snprintf(url, sizeof url, "%s%s", CONFIG_FIDO_GATEWAY_URL, path);
+    esp_http_client_set_url(c, url);  // same host: the open connection is kept
+    esp_http_client_set_method(c, HTTP_METHOD_POST);
+    esp_http_client_set_header(c, "Content-Type", content_type);
     esp_http_client_set_user_data(c, &ctx);
     int64_t t0 = ms_now();
     if (esp_http_client_open(c, (int)wav_len) != ESP_OK) {
@@ -257,25 +264,62 @@ static esp_err_t voice_attempt(const uint8_t *wav, size_t wav_len, gateway_reply
     return err;
 }
 
-esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *out,
-                         net_audio_sink_t sink, void *sink_ctx)
+esp_err_t net_audio_post(const char *path, const uint8_t *wav, size_t wav_len,
+                         const char *content_type, gateway_reply_t *out, net_audio_sink_t sink,
+                         void *sink_ctx)
 {
     memset(out, 0, sizeof *out);
     if (!net_connected()) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t err = voice_attempt(wav, wav_len, out, sink, sink_ctx);
+    esp_err_t err = voice_attempt(path, content_type, wav, wav_len, out, sink, sink_ctx);
     if (err == ESP_ERR_INVALID_RESPONSE) {
         ESP_LOGI(TAG, "connection was stale; retrying on a fresh one");
         voice_client_reset();
         memset(out, 0, sizeof *out);
-        err = voice_attempt(wav, wav_len, out, sink, sink_ctx);
+        err = voice_attempt(path, content_type, wav, wav_len, out, sink, sink_ctx);
         if (err == ESP_ERR_INVALID_RESPONSE) {
             voice_client_reset();
             err = ESP_ERR_HTTP_CONNECT;
         }
     }
     return err;
+}
+
+esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *out,
+                         net_audio_sink_t sink, void *sink_ctx)
+{
+    return net_audio_post("/v1/voice", wav, wav_len, "audio/x-fido-adpcm", out, sink, sink_ctx);
+}
+
+esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset)
+{
+    if (!net_connected()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_http_client_handle_t c = client_for("/v1/sync", 8000, NULL);
+    if (!c) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_http_client_set_method(c, HTTP_METHOD_GET);
+    char body[128] = {0};
+    esp_err_t err = esp_http_client_open(c, 0);
+    if (err == ESP_OK) {
+        esp_http_client_fetch_headers(c);
+        int status = esp_http_client_get_status_code(c);
+        int n = esp_http_client_read(c, body, sizeof body - 1);
+        err = (status == 200 && n > 0) ? ESP_OK : ESP_FAIL;
+    }
+    esp_http_client_cleanup(c);
+    // {"epoch": 1765400000, "utc_offset": -18000}: tiny, fixed shape; no JSON library needed.
+    const char *e = strstr(body, "\"epoch\":");
+    const char *o = strstr(body, "\"utc_offset\":");
+    if (err != ESP_OK || !e || !o) {
+        return ESP_FAIL;
+    }
+    *epoch = strtoll(e + 8, NULL, 10);
+    *utc_offset = (int32_t)strtol(o + 13, NULL, 10);
+    return *epoch > 1700000000 ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t net_post_event(const char *json)

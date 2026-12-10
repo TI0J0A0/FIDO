@@ -1,5 +1,6 @@
 #include "voice.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,7 +9,9 @@
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "face.h"
+#include "fido_clock.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "adpcm.h"
@@ -196,6 +199,17 @@ static void on_reply_chunk(const uint8_t *data, size_t len, void *ctx)
 
 static int s_volume = CONFIG_FIDO_SPEAKER_VOLUME;
 static volatile bool s_wake_request;
+static volatile bool s_pet_request;
+
+/* One timer at a time (D39): a new one replaces it. The countdown runs here, so it keeps working
+   without Wi-Fi; at the end the gateway speaks the reminder (or a chime if it can't). */
+static int s_timer_id;            // 0 = none
+static int64_t s_timer_end_us;
+
+#define NAP_AFTER_S 300           // idle this long -> nap (dim, eyes closed), like "vai dormir"
+#define NAP_AFTER_NIGHT_S 120     // sooner late at night (22:00-06:00, once the clock is known)
+#define PET_EVENT_EVERY_US (60LL * 1000000)
+#define TOPIC_EVERY_US (3LL * 60 * 1000000)  // local throttle; the gateway enforces 20 min
 
 static void tone(int freq, int ms, int amplitude)
 {
@@ -261,7 +275,24 @@ void voice_request_wake(void)
     s_wake_request = true;  // handled by the voice task (never inside an LVGL callback)
 }
 
-static void apply_command(const char *command)
+void voice_on_touch(const char *region, const char *gesture)
+{
+    (void)region;
+    bool touchy = !strcmp(gesture, "tap") || !strcmp(gesture, "pet") ||
+                  !strcmp(gesture, "double_tap");
+    if (face_is_sleeping() && touchy) {
+        s_wake_request = true;
+    } else if (!strcmp(gesture, "pet")) {
+        s_pet_request = true;
+    }
+}
+
+static int64_t now_us(void)
+{
+    return esp_timer_get_time();
+}
+
+static void apply_command(const char *command, const char *timer)
 {
     static const int UP[] = {660, 880}, DOWN[] = {880, 660};
     static const int SLEEP[] = {784, 523, 392}, WAKE[] = {523, 659, 784};
@@ -279,6 +310,19 @@ static void apply_command(const char *command)
     } else if (strcmp(command, "wake") == 0) {
         set_sleeping(false);
         chime(WAKE, 3);
+    } else if (strcmp(command, "timer") == 0) {
+        int id = 0, seconds = 0;
+        if (sscanf(timer, "%d,%d", &id, &seconds) == 2 && id > 0 && seconds > 0) {
+            s_timer_id = id;
+            s_timer_end_us = now_us() + (int64_t)seconds * 1000000;
+            ESP_LOGI(TAG, "timer %d: %d s", id, seconds);
+        }
+    } else if (strcmp(command, "timer_cancel") == 0) {
+        s_timer_id = 0;
+        display_lock();
+        face_set_timer(-1);
+        bsp_display_unlock();
+        chime(DOWN, 2);
     } else {
         ESP_LOGW(TAG, "unknown command '%s'", command);
     }
@@ -324,13 +368,101 @@ static void talk_once(uint8_t *buf, size_t cap_samples, uint8_t *packed)
         face_set_expression(reply.expression);
         bsp_display_unlock();
         if (reply.command[0]) {
-            apply_command(reply.command);
+            apply_command(reply.command, reply.timer);
         }
     } else {
         ESP_LOGW(TAG, "voice turn failed (%s, HTTP %d)", esp_err_to_name(err), reply.http_status);
         face_activity(FACE_CONFUSED);
         vTaskDelay(pdMS_TO_TICKS(1500));
         face_activity(FACE_ACTIVITY_NONE);
+    }
+}
+
+/* POST to the gateway and play whatever audio comes back (topics, reminders). True if it spoke. */
+static bool speak_from(const char *path, const char *json)
+{
+    gateway_reply_t reply;
+    stream_t st = {0};
+    esp_err_t err = net_audio_post(path, (const uint8_t *)json, strlen(json), "application/json",
+                                   &reply, on_reply_chunk, &st);
+    bool spoke = err == ESP_OK && reply.http_status == 200 && reply.audio_len > 0;
+    face_activity(FACE_ACTIVITY_NONE);
+    if (spoke && reply.expression[0]) {
+        display_lock();
+        face_set_expression(reply.expression);
+        bsp_display_unlock();
+    }
+    ESP_LOGI(TAG, "%s: HTTP %d, %u bytes", path, reply.http_status, (unsigned)reply.audio_len);
+    return spoke;
+}
+
+static void ask_topic(const char *reason)
+{
+    static int64_t last;
+    if (!net_connected() || (last && now_us() - last < TOPIC_EVERY_US)) {
+        return;
+    }
+    last = now_us();
+    char json[48];
+    snprintf(json, sizeof json, "{\"reason\":\"%s\"}", reason);
+    speak_from("/v1/topic", json);  // 204 most of the time: the gateway decides when to talk
+}
+
+static void ring_timer(void)
+{
+    static const int ALARM[] = {784, 988, 1175, 1568};
+    int id = s_timer_id;
+    s_timer_id = 0;
+    if (face_is_sleeping()) {
+        set_sleeping(false);
+    }
+    display_lock();
+    face_set_timer(0);
+    face_set_alarm(true);
+    bsp_display_unlock();
+    chime(ALARM, 4);
+    chime(ALARM, 4);
+    char json[32];
+    snprintf(json, sizeof json, "{\"id\":%d}", id);
+    if (!net_connected() || !speak_from("/v1/reminder", json)) {
+        for (int i = 0; i < 4; i++) {  // offline: ring a bit longer instead
+            vTaskDelay(pdMS_TO_TICKS(400));
+            chime(ALARM, 4);
+        }
+    }
+    display_lock();
+    face_set_alarm(false);
+    face_set_timer(-1);
+    bsp_display_unlock();
+}
+
+/* Once a second: timer countdown, Wi-Fi icon, idle nap. */
+static void housekeeping(void)
+{
+    static bool wifi_shown;
+    bool wifi = net_connected();
+    if (wifi != wifi_shown) {
+        wifi_shown = wifi;
+        display_lock();
+        face_set_wifi(wifi);
+        bsp_display_unlock();
+    }
+    if (s_timer_id) {
+        int64_t left = (s_timer_end_us - now_us()) / 1000000;
+        if (left <= 0) {
+            ring_timer();
+        } else {
+            display_lock();
+            face_set_timer((int)left);
+            bsp_display_unlock();
+        }
+    }
+    int h = 0, m = 0;
+    bool night = fido_clock_local(&h, &m) && (h >= 22 || h < 6);
+    if (!face_is_sleeping() && face_idle_seconds() > (night ? NAP_AFTER_NIGHT_S : NAP_AFTER_S)) {
+        ESP_LOGI(TAG, "nobody around: napping");
+        set_sleeping(true);
+        net_post_event("{\"type\":\"device.idle\",\"payload\":{}}");
     }
 }
 
@@ -344,6 +476,7 @@ static void voice_task(void *arg)
         ESP_LOGE(TAG, "no PSRAM for the recording buffers");
         vTaskDelete(NULL);
     }
+    int64_t next_house = 0, last_pet_event = 0;
     for (;;) {
         if (s_wake_request) {
             s_wake_request = false;
@@ -352,7 +485,20 @@ static void voice_task(void *arg)
                 set_sleeping(false);
                 chime(WAKE, 3);
                 net_post_event("{\"type\":\"device.woke\",\"payload\":{}}");
+                ask_topic("wake");  // "Bom dia! ..." now and then (the gateway decides)
             }
+        }
+        if (s_pet_request) {
+            s_pet_request = false;
+            if (now_us() - last_pet_event > PET_EVENT_EVERY_US || !last_pet_event) {
+                last_pet_event = now_us();
+                net_post_event("{\"type\":\"device.petted\",\"payload\":{}}");
+            }
+            ask_topic("pet");
+        }
+        if (now_us() >= next_house) {
+            next_house = now_us() + 1000000;
+            housekeeping();
         }
         if (button_down()) {
             if (!net_connected()) {

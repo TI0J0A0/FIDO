@@ -11,3 +11,6 @@
 esp_err_t voice_start(void);
 /* Wake from sleep (e.g. a tap on the screen). Safe to call from an LVGL callback. */
 void voice_request_wake(void);
+/* A touch gesture from the face (LVGL task): wakes FIDO, counts a pet, may start a topic (D39).
+   Only sets flags; the voice task does the network work. */
+void voice_on_touch(const char *region, const char *gesture);

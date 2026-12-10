@@ -27,7 +27,9 @@ typedef enum {
     FACE_CONFUSED,   // something failed (no Wi-Fi, gateway error): "?" and a tilted look
 } face_activity_t;
 
-typedef void (*face_touch_cb_t)(const char *region);
+/* region: "eye", "head", "body", "screen"; gesture: "tap", "double_tap", "pet", "swipe_down",
+   "swipe_up". Runs inside the LVGL task: never block in it. */
+typedef void (*face_touch_cb_t)(const char *region, const char *gesture);
 
 void face_create(face_touch_cb_t on_touch);
 void face_set_state(face_state_t state);
@@ -39,3 +41,16 @@ void face_set_expression(const char *expression);
    ears down, chest dark, a "z". Voice activities still show over it. */
 void face_set_sleeping(bool sleeping);
 bool face_is_sleeping(void);
+
+/* ---- D39: a livelier screen ---- */
+/* Local time: picks the sky (night, dawn, day, dusk), moves the sun or moon, feeds the clock. */
+void face_set_time(int hour, int minute);
+/* Facts shown in the status panel (swipe down). level < 0 = unknown. */
+void face_set_battery(int level, bool charging);
+void face_set_wifi(bool connected);
+/* Countdown chip at the top right; remaining < 0 hides it. */
+void face_set_timer(int remaining_s);
+/* A finished timer is ringing: alert look, blinking bell. */
+void face_set_alarm(bool ringing);
+/* Seconds since the last touch, voice turn or wake-up (for the idle nap). */
+float face_idle_seconds(void);

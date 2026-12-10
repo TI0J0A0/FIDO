@@ -133,6 +133,29 @@ static Wi-Fi RX buffers. After Wi-Fi and audio, ~160 KB internal RAM stays free;
 - **Mic gain 27 dB:** 30 dB still clipped (peak 32767) when speaking close.
 - Logs per turn: `turn timing (ms): connect, upload, server, stream | stt= reply= tts=`.
 
+## Slice 4: a livelier screen (D39, 2026-12-11)
+
+- **Clock:** `fido_clock.c` fetches `GET /v1/sync` (Unix time + the owner's UTC offset), sets the
+  system time, re-syncs every 3 h (every 5 s until the first success). No SNTP or timezone database.
+- **Sky:** the screen background is a vertical gradient by time (night 19-5, dawn 5-7, day 7-17,
+  dusk 17-19) with a ground strip, a sun (6:00-18:00) or moon on an arc behind FIDO, 14 twinkling
+  stars, and two drifting clouds by day. Black, as before, until the clock is known.
+- **Gestures** (screen events PRESSED/PRESSING/RELEASED): a stroke of 140 px on the head = pet (squint,
+  ears back, hearts; posts `device.petted`); tap on the eye = blink; double tap (< 0.4 s) = trick
+  (double hop, wiggling ears, hearts); swipe down = status panel (clock in 48 px, battery, Wi-Fi,
+  timer), swipe up or tap closes it, auto-closes after 6 s.
+- **Hearts:** one 28x28 ARGB8888 image drawn at boot from the heart curve with 3x3 supersampling,
+  shared by six floating instances.
+- **Idle life:** after 45 s without touch or voice, every 25-60 s a yawn, a stretch or a slow look
+  around (more yawns at night); eyes a bit heavier from 22:00. Nap after 5 min idle (2 min at night):
+  same as "vai dormir", posts `device.idle`; any touch wakes him and may start a topic.
+- **Timer:** one at a time, counted on the board (rings without Wi-Fi). Bell chip at the top right; at
+  the end: alert face, blinking bell, amber chest, chime, then the spoken reminder from the gateway
+  (or a longer chime offline).
+- The persistent HTTPS connection now serves `/v1/voice`, `/v1/topic` and `/v1/reminder`
+  (`esp_http_client_set_url` keeps the connection for the same host).
+- Measured: 30 fps, 12 ms per frame with the night sky; app 1.6 MB (80% of the partition free).
+
 ## Next slices
 
 1. Battery arrives: verify charging/low-battery looks, percent accuracy, and voice on battery.

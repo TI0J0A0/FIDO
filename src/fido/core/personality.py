@@ -32,7 +32,7 @@ from fido.core.events import (
     new_event,
 )
 
-RULE_VERSION = "personality-rules/1"
+RULE_VERSION = "personality-rules/2"
 
 # Familiarity is deliberately NOT here: it never decays, so absence is never punished.
 RECOVERING_FIELDS = ("mood", "energy", "curiosity")
@@ -69,6 +69,7 @@ class CoreState(Frozen):
     resting: bool = False
     last_recovery_at: datetime
     last_familiarity_at: datetime | None = None
+    last_petted_at: datetime | None = None
 
 
 class PersonalityRules(Frozen):
@@ -81,6 +82,9 @@ class PersonalityRules(Frozen):
     conversation_mood_delta: float = Field(default=2.0, ge=-10, le=10)
     conversation_energy_delta: float = Field(default=-1.0, ge=-10, le=10)
     discovery_curiosity_delta: float = Field(default=5.0, ge=0, le=20)
+    pet_mood_delta: float = Field(default=3.0, ge=0, le=10)
+    pet_familiarity_increment: float = Field(default=0.5, ge=0, le=10)
+    pet_cooldown_minutes: float = Field(default=10.0, ge=0)
     low_battery_threshold: int = Field(default=20, ge=1, le=99)
     happy_mood_threshold: float = 75.0
     curious_threshold: float = 85.0
@@ -227,6 +231,22 @@ def apply_effect(
 
         case EventType.DEVICE_WOKE:
             return state.model_copy(update={"resting": False}), "woke up: no longer resting"
+
+        case EventType.DEVICE_PETTED:
+            woke = state.model_copy(update={"resting": False})
+            if state.last_petted_at is not None and now - state.last_petted_at < timedelta(
+                minutes=rules.pet_cooldown_minutes
+            ):
+                return woke, "petted: values unchanged (cooldown)"
+            new = _with_values(
+                woke,
+                mood=v.mood + rules.pet_mood_delta,
+                familiarity=v.familiarity + rules.pet_familiarity_increment,
+            ).model_copy(update={"last_petted_at": now})
+            return new, (
+                f"petted: mood {rules.pet_mood_delta:+g}, "
+                f"familiarity {rules.pet_familiarity_increment:+g}"
+            )
 
         case EventType.TIME_TICK:
             return state, "time tick"

@@ -27,6 +27,7 @@ class EventType(StrEnum):
     DEVICE_CHARGING_STOPPED = "device.charging_stopped"
     DEVICE_IDLE = "device.idle"
     DEVICE_WOKE = "device.woke"
+    DEVICE_PETTED = "device.petted"  # a stroke on the head on the touch screen
     TIME_TICK = "time.tick"
 
 
@@ -64,6 +65,7 @@ PAYLOAD_MODELS: dict[EventType, type[BaseModel]] = {
     EventType.DEVICE_CHARGING_STOPPED: EmptyPayload,
     EventType.DEVICE_IDLE: EmptyPayload,
     EventType.DEVICE_WOKE: EmptyPayload,
+    EventType.DEVICE_PETTED: EmptyPayload,
     EventType.TIME_TICK: EmptyPayload,
 }
 

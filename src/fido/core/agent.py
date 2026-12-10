@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 from typing import Any, Literal
@@ -111,6 +111,21 @@ SPOKEN_TURN_RULE = (
     "\nThis turn arrived by voice and your reply will be spoken aloud: answer in one or two short "
     "sentences (about 30 words), no lists, no markdown, no emoji."
 )
+# FIDO starts a conversation himself (D39): a pet on the head or waking up, at most every
+# `topic_min_minutes`. Trusted instructions; the stored "user" message is only a marker.
+TOPIC_RULE = (
+    "\n\nThis turn has no message from the owner: they just {cue}. Start the conversation "
+    "yourself in one or two short spoken sentences, ending with a question. Choose ONE: a "
+    "surprising, true fact connected to one of the owner's interests; or a caring follow-up on "
+    "something the owner told you before (memories or recent history) if it is still relevant. "
+    "{extra}Do not repeat a topic from the recent history. No lists, no emoji."
+)
+TOPIC_CUES = {
+    "pet": ("petted you on the head", ""),
+    "wake": ("woke you up", "Open with a short greeting that fits the local time. "),
+}
+TOPIC_MARKERS = {"pet": "(carinho na cabeça do FIDO)", "wake": "(o dono acordou o FIDO)"}
+TOPIC_QUIET_HOURS = (23, 7)  # no spontaneous talk after a pet at night (waking still greets)
 TTS_TOKENS_PER_SECOND = 25  # observed live: 79 tokens for 3.13 s
 _PT_MARKERS = {
     "oi",
@@ -209,6 +224,7 @@ class FidoCore:
         self.interest_rules = InterestRules()
         self._voice_turns = 0
         self._budget_warned: set[tuple[str, str, float]] = set()
+        self._last_topic_at: datetime | None = None
         self.tools = tools if tools is not None else default_registry()
         self.engine.ensure_initialized()
         self._system_instructions = build_system_instructions(identity)
@@ -449,9 +465,47 @@ class FidoCore:
         log_event("command.applied", command=str(match.command))
         return derive_visual_state(self.engine.preview(), self.engine.rules)
 
+    def start_topic(self, reason: str) -> TurnResult | None:
+        """FIDO speaks first (D39), after a pet ("pet") or on waking ("wake"). None when it is not
+        the moment: too soon since the last one, resting, or a pet during quiet hours."""
+        if reason not in TOPIC_CUES:
+            return None
+        now = self.clock.now()
+        gap = timedelta(minutes=self.config.topic_min_minutes)
+        if self._last_topic_at is not None and now - self._last_topic_at < gap:
+            return None
+        hour = now.astimezone(self.timezone).hour
+        start, end = TOPIC_QUIET_HOURS
+        if reason == "pet" and (hour >= start or hour < end):
+            return None
+        if reason == "pet" and self.engine.preview().resting:
+            return None
+        self._last_topic_at = now
+        cue, extra = TOPIC_CUES[reason]
+        result = self._turn(
+            TOPIC_MARKERS[reason],
+            spoken=True,
+            extra_rule=TOPIC_RULE.format(cue=cue, extra=extra),
+            use_tools=False,
+            learn=False,
+        )
+        log_event("topic.started", reason=reason, ok=result.ok)
+        return result
+
     def handle_user_input(self, raw_text: str, *, spoken: bool = False) -> TurnResult:
         """One conversation turn. `spoken=True` when the input came by voice and the reply will be
         spoken: the model is asked for a short, list-free answer (less to synthesize and send)."""
+        return self._turn(raw_text, spoken=spoken)
+
+    def _turn(
+        self,
+        raw_text: str,
+        *,
+        spoken: bool = False,
+        extra_rule: str = "",
+        use_tools: bool = True,
+        learn: bool = True,
+    ) -> TurnResult:
         request_id = uuid4().hex
         started = time.perf_counter()
         default_lang = self.identity.languages.default
@@ -483,7 +537,8 @@ class FidoCore:
             system_instructions=with_tone(
                 self._system_instructions, self._tone(state.values, visual.operational_state)
             )
-            + (SPOKEN_TURN_RULE if spoken else ""),
+            + (SPOKEN_TURN_RULE if spoken else "")
+            + extra_rule,
             context=ContextBundle(
                 assistant_name=self.identity.name,
                 language=language,
@@ -505,7 +560,7 @@ class FidoCore:
         # budget gate on its own. The last round offers no tools, forcing a text answer.
         rounds: list[ToolRound] = []
         tools_used: list[str] = []
-        max_rounds = self.config.max_tool_rounds
+        max_rounds = self.config.max_tool_rounds if use_tools else 0
         declarations = self.tools.declarations()
         for round_no in range(max_rounds + 1):
             offer_tools = round_no < max_rounds
@@ -559,7 +614,7 @@ class FidoCore:
                     )
                 )
                 self.repo.prune_messages(self.config.max_stored_messages)
-                if self.config.interest_learning:
+                if learn and self.config.interest_learning:
                     self._learn_from_message(text, now)
         except StorageError as exc:
             log_event("turn.failed", request_id=request_id, error="storage_error")
