@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FIDO · avatar v1</title>
+<style>
+  :root {
+    --bg: #0c0e0f; --panel: #15191b; --line: #262c2f; --text: #e9e6dd; --muted: #8d948f;
+    --teal: #4df5d8; --amber: #ffb547;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; align-items: center; justify-content: center; padding: 24px;
+  }
+  .wrap { display: flex; gap: 32px; align-items: flex-start; flex-wrap: wrap; justify-content: center; }
+  .device { padding: 18px; border-radius: 52px; background: linear-gradient(160deg, #2a2f31, #151819); box-shadow: 0 20px 60px #0008, inset 0 1px 0 #ffffff14; }
+  .screen { width: 480px; max-width: calc(100vw - 84px); aspect-ratio: 1; border-radius: 36px; overflow: hidden; background: #000; }
+  .screen svg { display: block; width: 100%; height: 100%; touch-action: none; cursor: pointer; user-select: none; -webkit-user-select: none; }
+  .touch { margin: 0; padding-left: 18px; font-size: 13px; color: #c3c7c1; }
+  .touch li { margin: 2px 0; }
+  .touch b { color: var(--text); font-weight: 600; }
+  #touchlog { margin: 8px 0 0; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #ff9aa6; min-height: 18px; }
+  .panel { width: 340px; background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 22px; }
+  h1 { margin: 0 0 2px; font-size: 20px; letter-spacing: .02em; }
+  .sub { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  h2 { margin: 18px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); font-weight: 600; }
+  .grid { display: flex; flex-wrap: wrap; gap: 6px; }
+  button {
+    font: inherit; font-size: 13px; color: var(--text); background: #1d2224; border: 1px solid var(--line);
+    border-radius: 999px; padding: 6px 12px; cursor: pointer; transition: background .15s, border-color .15s;
+  }
+  button:hover { border-color: #3a4245; }
+  button.on { background: #12352f; border-color: var(--teal); color: #c9fff4; }
+  .locked button { opacity: .38; cursor: not-allowed; }
+  .locked button.on { opacity: .8; }
+  .readout { margin-top: 18px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; background: #0c0f10; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; color: #c9fff4; }
+  .desc { margin: 10px 0 0; font-size: 13px; color: #c3c7c1; min-height: 60px; }
+  .note { margin: 8px 0 0; font-size: 12px; color: var(--amber); min-height: 18px; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin-top: 18px; }
+  .row label { font-size: 13px; color: #c3c7c1; display: flex; gap: 8px; align-items: center; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="device"><div class="screen">
+  <svg id="scr" viewBox="0 0 480 480" xmlns="http://www.w3.org/2000/svg" aria-label="FIDO">
+    <defs>
+      <linearGradient id="shell" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#f6f2e8"/><stop offset="1" stop-color="#cbc4b4"/>
+      </linearGradient>
+      <linearGradient id="shellBody" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#ebe6da"/><stop offset=".7" stop-color="#c4bdad"/><stop offset="1" stop-color="#a8a191"/>
+      </linearGradient>
+      <linearGradient id="leg" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0" stop-color="#7d796f"/><stop offset=".5" stop-color="#9a958a"/><stop offset="1" stop-color="#6e6a61"/>
+      </linearGradient>
+      <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+        <feGaussianBlur stdDeviation="5" result="b"/>
+        <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+      <filter id="softglow" x="-60%" y="-60%" width="220%" height="220%">
+        <feGaussianBlur stdDeviation="3" result="b"/>
+        <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+      <clipPath id="visorClip"><rect x="157" y="100" width="166" height="94" rx="42"/></clipPath>
+    </defs>
+
+    <ellipse id="shadow" cx="240" cy="414" rx="125" ry="11" fill="#1a1c1d"/>
+
+    <g id="fido">
+      <!-- back legs (behind everything) -->
+      <g id="backLegs">
+        <rect x="120" y="300" width="34" height="110" rx="15" fill="#5e5b54"/>
+        <rect x="326" y="300" width="34" height="110" rx="15" fill="#5e5b54"/>
+      </g>
+      <g id="backFeet" fill="#1e1f20">
+        <ellipse cx="137" cy="408" rx="22" ry="7"/><ellipse cx="343" cy="408" rx="22" ry="7"/>
+      </g>
+      <!-- front legs -->
+      <g id="frontLegs">
+        <rect x="160" y="320" width="40" height="90" rx="17" fill="url(#leg)"/>
+        <rect x="280" y="320" width="40" height="90" rx="17" fill="url(#leg)"/>
+        <circle cx="180" cy="366" r="7" fill="#5a5750"/><circle cx="300" cy="366" r="7" fill="#5a5750"/>
+      </g>
+      <g id="frontFeet" fill="#2a2b2c">
+        <rect x="153" y="398" width="54" height="15" rx="7.5"/><rect x="273" y="398" width="54" height="15" rx="7.5"/>
+      </g>
+
+      <g id="posture">
+        <!-- tail antenna, peeks out behind the body -->
+        <g id="tail">
+          <path d="M330 262 Q354 236 374 204" stroke="#8c887e" stroke-width="9" stroke-linecap="round" fill="none"/>
+          <circle cx="376" cy="200" r="8" fill="#ffb547" filter="url(#softglow)"/>
+        </g>
+
+        <!-- body -->
+        <rect x="132" y="222" width="216" height="134" rx="46" fill="url(#shellBody)"/>
+        <rect x="146" y="232" width="188" height="10" rx="5" fill="#ffffff" opacity=".18"/>
+        <circle cx="153" cy="258" r="4" fill="#a39c8d"/><circle cx="327" cy="258" r="4" fill="#a39c8d"/>
+        <rect x="190" y="282" width="100" height="36" rx="12" fill="#101516" stroke="#6f6a60" stroke-width="2"/>
+        <g id="segs"></g>
+
+        <!-- collar + tag -->
+        <rect x="196" y="212" width="88" height="20" rx="10" fill="#e8604c"/>
+        <circle cx="240" cy="238" r="9" fill="#ffcf6b" stroke="#c9952f" stroke-width="1.5"/>
+        <text x="240" y="241.5" text-anchor="middle" font-size="10" font-weight="700" fill="#7a5410" font-family="system-ui, sans-serif">F</text>
+
+        <!-- head -->
+        <g id="head">
+          <g id="earL">
+            <rect x="140" y="22" width="32" height="72" rx="16" fill="url(#shell)"/>
+            <rect x="148" y="34" width="16" height="42" rx="8" fill="#b8b1a1"/>
+            <circle id="earTipL" cx="156" cy="36" r="4.5" fill="#ffb547" filter="url(#softglow)"/>
+          </g>
+          <g id="earR">
+            <rect x="308" y="22" width="32" height="72" rx="16" fill="url(#shell)"/>
+            <rect x="316" y="34" width="16" height="42" rx="8" fill="#b8b1a1"/>
+            <circle id="earTipR" cx="324" cy="36" r="4.5" fill="#ffb547" filter="url(#softglow)"/>
+          </g>
+          <rect x="128" y="70" width="224" height="150" rx="58" fill="url(#shell)"/>
+          <rect x="150" y="78" width="180" height="12" rx="6" fill="#fff" opacity=".35"/>
+          <rect x="136" y="132" width="8" height="32" rx="4" fill="#b5ae9f"/>
+          <rect x="336" y="132" width="8" height="32" rx="4" fill="#b5ae9f"/>
+          <rect id="visor" x="155" y="98" width="170" height="98" rx="44" fill="#081013" stroke="#2a3033" stroke-width="4"/>
+          <g clip-path="url(#visorClip)">
+            <g id="eyeLook">
+              <g id="eyeScale">
+                <circle id="ring" cx="240" cy="147" r="28" fill="none" stroke="#4df5d8" stroke-width="3"/>
+                <circle id="eyeCore" cx="240" cy="147" r="28" fill="#4df5d8" filter="url(#glow)"/>
+                <circle id="eyeHi" cx="251" cy="136" r="6" fill="#fff" opacity=".85"/>
+                <g id="eyeX" stroke="#9aa09d" stroke-width="6" stroke-linecap="round" opacity="0">
+                  <line x1="226" y1="133" x2="254" y2="161"/><line x1="254" y1="133" x2="226" y2="161"/>
+                </g>
+              </g>
+              <g id="dots" opacity="0">
+                <circle cx="262" cy="147" r="6"/><circle cx="229" cy="166" r="6"/><circle cx="229" cy="128" r="6"/>
+              </g>
+              <circle id="cheek" cx="240" cy="240" r="34" fill="#081013"/>
+            </g>
+            <rect id="lid" x="150" y="-8" width="180" height="100" fill="#081013"/>
+            <g id="bars" opacity="0"></g>
+          </g>
+          <path d="M176 112 Q196 104 222 104" stroke="#fff" stroke-width="4" stroke-linecap="round" fill="none" opacity=".10"/>
+        </g>
+      </g>
+    </g>
+
+    <!-- overlays -->
+    <g id="hearts"></g>
+    <text id="exclaim" x="0" y="0" text-anchor="middle" font-size="40" font-weight="800" fill="#ffb547" font-family="system-ui, sans-serif" opacity="0">!</text>
+    <circle id="ripple" cx="0" cy="0" r="6" fill="none" stroke="#e9e6dd" stroke-width="2" opacity="0"/>
+    <g id="zzz" fill="#9fb7b2" font-family="system-ui, sans-serif" font-weight="700" opacity="0">
+      <text x="0" y="0" font-size="18">z</text><text x="0" y="0" font-size="22">z</text><text x="0" y="0" font-size="26">Z</text>
+    </g>
+    <path id="bolt" d="M246 18 L226 50 L240 50 L232 76 L256 42 L242 42 Z" fill="#ffb547" filter="url(#softglow)" opacity="0"/>
+    <g id="batt" opacity="0">
+      <rect x="216" y="28" width="44" height="22" rx="5" fill="none" stroke="#ff6a55" stroke-width="3"/>
+      <rect x="261" y="34" width="5" height="10" rx="2" fill="#ff6a55"/>
+      <rect x="220" y="32" width="8" height="14" rx="2" fill="#ff6a55"/>
+    </g>
+    <g id="waves" fill="none" stroke="#4df5d8" stroke-width="3" stroke-linecap="round" opacity="0">
+      <path id="wl1" d="M110 128 Q98 150 110 172"/><path id="wl2" d="M96 118 Q80 150 96 182"/>
+      <path id="wr1" d="M370 128 Q382 150 370 172"/><path id="wr2" d="M384 118 Q400 150 384 182"/>
+    </g>
+    <g id="wifi" fill="none" stroke="#8a908d" stroke-width="3.5" stroke-linecap="round" opacity="0">
+      <path d="M216 44 Q240 26 264 44"/><path d="M225 53 Q240 42 255 53"/><circle cx="240" cy="62" r="3" fill="#8a908d" stroke="none"/>
+      <line x1="222" y1="30" x2="258" y2="66"/>
+    </g>
+  </svg>
+  </div></div>
+
+  <div class="panel">
+    <h1>FIDO · avatar v1</h1>
+    <p class="sub">Protótipo da tela 480×480 (AMOLED). Segue o contrato <code>VisualState</code> do Core. Reage ao toque.</p>
+
+    <h2>Estado operacional</h2>
+    <div class="grid" id="ops"></div>
+
+    <h2>Expressão</h2>
+    <div class="grid" id="exprs"></div>
+    <p class="note" id="note"></p>
+
+    <div class="readout" id="readout"></div>
+    <p class="desc" id="desc"></p>
+
+    <h2>Toque (clique ou toque na tela)</h2>
+    <ul class="touch">
+      <li><b>Cabeça:</b> carinho. Olho feliz, pulinho, rabo abanando, corações.</li>
+      <li><b>Arrastar na cabeça:</b> cafuné. Fecha o olho feliz e a cabeça segue o dedo.</li>
+      <li><b>Segurar na cabeça:</b> relaxa enquanto você segura.</li>
+      <li><b>Olho:</b> boop, um susto rápido com "!". Três seguidos: fica tonto.</li>
+      <li><b>Corpo:</b> cócegas. Se sacode e o peito acende em onda.</li>
+      <li><b>Orelha:</b> ela balança.</li>
+      <li><b>Fora dele:</b> olha para o ponto e inclina a cabeça.</li>
+      <li>Com o dedo na tela, o olho segue o dedo. A reação fica mais contida em outros estados; dormindo, ele só espia; offline, nada.</li>
+    </ul>
+    <p id="touchlog">toque: —</p>
+
+    <div class="row">
+      <label><input type="checkbox" id="demo"> Demo automático</label>
+    </div>
+  </div>
+</div>
+
+<script>
+// ---------------------------------------------------------------- contract (mirrors src/fido/core/contracts.py)
+const OPS = ['idle', 'listening', 'thinking', 'speaking', 'resting', 'low_battery', 'charging', 'offline'];
+const EXPRS = ['neutral', 'happy', 'curious', 'calm', 'tired'];
+// Expressions are cosmetic: they only modulate these states. Elsewhere the Core pins the
+// expression itself (derive_visual_state): charging->happy, low_battery->tired, resting->calm.
+const EXPR_FREE = ['idle', 'listening', 'thinking', 'speaking'];
+const PINNED = { charging: 'happy', low_battery: 'tired', resting: 'calm', offline: 'neutral' };
+
+const DESC_OP = {
+  idle: 'Parado, respirando devagar. Pisca e olha em volta de vez em quando; às vezes mexe uma orelha.',
+  listening: 'Orelhas em pé, corpo quieto, olho centrado e um anel pulsando. Ondas dos lados da cabeça.',
+  thinking: 'O olho encolhe e três pontos giram em volta. A cabeça balança e o peito varre rápido.',
+  speaking: 'O olho e as barrinhas no visor pulsam no ritmo da fala; o peito acompanha o volume.',
+  resting: 'Deitado, pernas recolhidas, orelhas caídas, olho fechado e "z" subindo.',
+  low_battery: 'Meio agachado e sem energia: olho âmbar meio fechado, só um segmento vermelho piscando.',
+  charging: 'Deitado e contente: olho em arco, raio no alto, o painel do peito vai enchendo.',
+  offline: 'Sem cor, olho em X, imóvel. Ícone de sem conexão no alto.',
+};
+const DESC_EXPR = {
+  neutral: '',
+  happy: 'Feliz: olho sorrindo (∩), pulinhos e rabo abanando rápido.',
+  curious: 'Curioso: cabeça inclinada, uma orelha levantada, olho maior olhando em volta.',
+  calm: 'Calmo: pálpebra um pouco baixa, respiração e rabo lentos.',
+  tired: 'Cansado: orelhas caídas, olho meio fechado, corpo mais baixo, rabo parado.',
+};
+
+// ---------------------------------------------------------------- pose model
+// Every look is a set of numbers. The same table can drive LVGL on the ESP32 later.
+const TEAL = [77, 245, 216], AMBER = [255, 181, 71];
+
+function targetPose(op, expr) {
+  const t = {
+    bodyY: 0, legS: 1, headY: 0, tilt: 0, earL: -14, earR: 14, lidY: 92, cheekY: 240,
+    eyeS: 1, eyeOpen: 1, dim: 1, gray: 0, bobAmp: 3, bobSpd: .32, wagAmp: 6, wagSpd: .9,
+    tailBase: 0, thinking: 0, ring: 0, speaking: 0, offlineX: 0, eyeYoff: 0,
+    zzz: 0, bolt: 0, batt: 0, waves: 0, wifi: 0, sacc: 1, col: TEAL,
+  };
+  if (EXPR_FREE.includes(op)) {
+    if (expr === 'happy') Object.assign(t, { cheekY: 177, earL: -6, earR: 6, bobAmp: 5, bobSpd: 1.3, wagAmp: 24, wagSpd: 3.2, tailBase: -10 });
+    if (expr === 'curious') Object.assign(t, { tilt: -11, earL: -8, earR: 34, eyeS: 1.14, wagAmp: 10, wagSpd: 1.5, sacc: 2 });
+    if (expr === 'calm') Object.assign(t, { lidY: 124, eyeOpen: .78, bobAmp: 2, bobSpd: .2, earL: -26, earR: 26, wagAmp: 3, wagSpd: .45, sacc: .4 });
+    if (expr === 'tired') Object.assign(t, { lidY: 137, eyeOpen: .5, bodyY: 10, headY: 6, tilt: 4, earL: -58, earR: 58, bobAmp: 1.5, bobSpd: .18, wagAmp: 0, tailBase: 35, sacc: .3 });
+  }
+  switch (op) {
+    case 'listening':
+      Object.assign(t, { earL: -2, earR: 2, ring: 1, waves: 1, sacc: 0, bobAmp: Math.min(t.bobAmp, 1.2), eyeS: Math.max(t.eyeS, 1.06), lidY: Math.min(t.lidY, 118), eyeOpen: Math.max(t.eyeOpen, .8) });
+      break;
+    case 'thinking':
+      Object.assign(t, { thinking: 1, eyeS: .42, earL: -24, earR: 6, sacc: 0, wagAmp: 2, cheekY: 240, lidY: Math.min(t.lidY, 110), eyeOpen: 1 });
+      break;
+    case 'speaking':
+      Object.assign(t, { speaking: 1, eyeYoff: -7, bobAmp: Math.max(t.bobAmp, 2), bobSpd: Math.max(t.bobSpd, .8), sacc: .3, cheekY: 240 });
+      break;
+    case 'resting':
+      Object.assign(t, { bodyY: 50, legS: .28, headY: 10, tilt: 3, earL: -72, earR: 72, lidY: 92, cheekY: 240, eyeS: 1, eyeOpen: .07, dim: .75, bobAmp: 2.2, bobSpd: .16, wagAmp: 0, tailBase: 62, sacc: 0, zzz: 1 });
+      break;
+    case 'low_battery':
+      Object.assign(t, { bodyY: 22, legS: .76, headY: 8, tilt: 5, earL: -62, earR: 62, lidY: 137, eyeOpen: .45, cheekY: 240, eyeS: .9, dim: .62, bobAmp: 1, bobSpd: .15, wagAmp: 0, tailBase: 45, sacc: .2, batt: 1, col: AMBER });
+      break;
+    case 'charging':
+      Object.assign(t, { bodyY: 50, legS: .28, headY: 8, tilt: -3, earL: -38, earR: 38, lidY: 92, cheekY: 171, eyeS: 1, dim: .9, bobAmp: 2, bobSpd: .2, wagAmp: 5, wagSpd: .5, tailBase: 40, sacc: 0, bolt: 1 });
+      break;
+    case 'offline':
+      Object.assign(t, { gray: 1, dim: .55, offlineX: 1, earL: -45, earR: 45, bobAmp: 0, wagAmp: 0, tailBase: 30, sacc: 0, lidY: 92, cheekY: 240, eyeS: 1, headY: 4, tilt: 6, wifi: 1 });
+      break;
+  }
+  return t;
+}
+
+// ---------------------------------------------------------------- state + UI
+let op = 'idle', expr = 'neutral';
+const $ = id => document.getElementById(id);
+
+function makeButtons(el, items, onPick) {
+  items.forEach(name => {
+    const b = document.createElement('button');
+    b.textContent = name; b.dataset.name = name;
+    b.onclick = () => { $('demo').checked = false; onPick(name); };
+    el.appendChild(b);
+  });
+}
+makeButtons($('ops'), OPS, n => setState(n, expr));
+makeButtons($('exprs'), EXPRS, n => { if (EXPR_FREE.includes(op)) setState(op, n); });
+
+function setState(nextOp, nextExpr) {
+  op = nextOp;
+  expr = EXPR_FREE.includes(op) ? nextExpr : PINNED[op];
+  if (EXPR_FREE.includes(op) && !EXPRS.includes(expr)) expr = 'neutral';
+  T = targetPose(op, expr);
+  document.querySelectorAll('#ops button').forEach(b => b.classList.toggle('on', b.dataset.name === op));
+  document.querySelectorAll('#exprs button').forEach(b => b.classList.toggle('on', b.dataset.name === expr));
+  const free = EXPR_FREE.includes(op);
+  $('exprs').classList.toggle('locked', !free);
+  $('note').textContent = free ? '' : `O estado operacional tem prioridade: em ${op} a expressão fica "${expr}", como no Core.`;
+  $('readout').textContent = `FIDO [${expr} | ${op}]`;
+  $('desc').textContent = [DESC_OP[op], free ? DESC_EXPR[expr] : ''].filter(Boolean).join(' ');
+}
+
+// demo script: one pass through every look, then loops
+const DEMO = [
+  ['idle', 'neutral'], ['idle', 'happy'], ['idle', 'curious'], ['listening', 'neutral'],
+  ['thinking', 'curious'], ['speaking', 'happy'], ['idle', 'calm'], ['idle', 'tired'],
+  ['low_battery'], ['charging'], ['resting'], ['offline'], ['idle', 'happy'],
+];
+let demoIdx = 0, demoNext = 0;
+
+// ---------------------------------------------------------------- animation loop
+let T = targetPose(op, expr);
+const P = JSON.parse(JSON.stringify(T));
+let last = performance.now(), time = 0, bobPh = 0, wagPh = 0;
+let eye = { x: 0, y: 0, tx: 0, ty: 0, next: 1 };
+let blink = { next: 2, t: -1 }, twitch = { next: 6, t: -1, side: 1 }, amp = 0;
+const segEls = [], segLvl = [0, 0, 0, 0, 0], barEls = [];
+const SVGNS = 'http://www.w3.org/2000/svg';
+for (let i = 0; i < 5; i++) {
+  const r = document.createElementNS(SVGNS, 'rect');
+  Object.entries({ x: 199 + i * 17, y: 292, width: 12, height: 16, rx: 3 }).forEach(([k, v]) => r.setAttribute(k, v));
+  $('segs').appendChild(r); segEls.push(r);
+  const b = document.createElementNS(SVGNS, 'rect');
+  Object.entries({ x: 219 + i * 9, width: 5, rx: 2.5 }).forEach(([k, v]) => b.setAttribute(k, v));
+  $('bars').appendChild(b); barEls.push(b);
+}
+const rgb = c => `rgb(${c.map(Math.round).join(',')})`;
+const lerp = (a, b, k) => a + (b - a) * k;
+const rand = (a, b) => a + Math.random() * (b - a);
+const blinkAllowed = () => ['idle', 'listening', 'speaking', 'low_battery'].includes(op) && R.w < .4;
+
+// ---------------------------------------------------------------- touch reactions
+// Touch is local and cosmetic: a quick reaction on top of the current pose, so it feels
+// instant. It never changes the operational state (waking up etc. stays the Core's call).
+const svg = $('scr');
+const INTENSITY = { idle: 1, listening: 1, charging: .75, speaking: .55, thinking: .55, low_battery: .4, resting: 1, offline: 0 };
+const HAPPY_EYE = { cheekY: 174, eyeOpen: 1, lidY: 92 };
+const REACT = {
+  pat:    { dur: 1.5, label: 'carinho', pose: { ...HAPPY_EYE, earL: -34, earR: 34, wagAmp: 26, wagSpd: 3.4, tailBase: -12, bobAmp: 1 }, hop: 1, hearts: 2 },
+  pet:    { sustain: true, label: 'cafuné', pose: { ...HAPPY_EYE, cheekY: 171, earL: -42, earR: 42, wagAmp: 22, wagSpd: 3, tailBase: -10, bobAmp: 1 }, follow: true },
+  hold:   { sustain: true, label: 'segurando: relaxa', pose: { ...HAPPY_EYE, cheekY: 170, earL: -60, earR: 60, wagAmp: 5, wagSpd: .6, bobAmp: 2.5, bobSpd: .18, bodyY: 8, headY: 4, tilt: -6 } },
+  boop:   { dur: .9, label: 'boop no olho', pose: { earL: -2, earR: 2, wagAmp: 0, tailBase: -20, cheekY: 240, lidY: 92 }, startle: 1, exclaim: 1 },
+  dizzy:  { dur: 1.9, label: 'tonto de tanto boop', pose: { thinking: 1, eyeS: .42, eyeOpen: 1, earL: -30, earR: 30, wagAmp: 0, cheekY: 240, lidY: 92 }, wobble: 1 },
+  tickle: { dur: 1.2, label: 'cócegas', pose: { ...HAPPY_EYE, wagAmp: 22, wagSpd: 4.2, earL: -20, earR: 20 }, shake: 1, ripple: 1 },
+  earL:   { dur: .55, label: 'orelha esquerda', pose: {}, kick: -1 },
+  earR:   { dur: .55, label: 'orelha direita', pose: {}, kick: 1 },
+  look:   { dur: 1.6, label: 'olha para o toque', pose: e => ({ tilt: e.x < 240 ? -9 : 9, earL: e.x < 240 ? -2 : -18, earR: e.x < 240 ? 18 : 2 }), gaze: 1.6 },
+  peek:   { dur: 1.5, label: 'dormindo: espia e volta a dormir', pose: { eyeOpen: .5, earL: -50 }, kick: 1 },
+  dream:  { sustain: true, label: 'dormindo: sorri no sono', pose: { ...HAPPY_EYE, cheekY: 171, wagAmp: 4, wagSpd: .5 } },
+};
+
+let R = { kind: null, t: 0, dur: 0, sustain: false, pose: {}, def: {}, intensity: 1, w: 0, extra: {} };
+let touch = { down: false, x: 240, y: 240, sx: 0, sy: 0, t0: 0, region: 'none', moved: false, mode: null };
+let gaze = { x: 240, y: 150, until: 0 }, petTilt = 0, boops = [], exclaimT = -9, fx = { x: 0, y: 0, t: -9 };
+const hearts = [];
+
+function react(kind, extra = {}) {
+  if (op === 'offline') { logTouch('offline: sem reação'); return; }
+  if (op === 'resting') kind = (kind === 'pet' || kind === 'hold') ? 'dream' : 'peek';
+  const def = REACT[kind];
+  R = { kind, t: 0, dur: def.dur || 0, sustain: !!def.sustain, def, extra,
+        pose: typeof def.pose === 'function' ? def.pose(extra) : def.pose,
+        intensity: INTENSITY[op], w: Math.min(R.w, .3), heartT: time };
+  if (def.hearts) spawnHearts(Math.max(1, Math.round(def.hearts * R.intensity)));
+  if (def.exclaim) exclaimT = time;
+  if (def.gaze) gaze = { x: extra.x, y: extra.y, until: time + def.gaze };
+  logTouch(def.label + (op !== 'idle' && op !== 'resting' ? ` (em ${op}, mais contido)` : ''));
+}
+function releaseSustain() { if (R.sustain) { R.sustain = false; R.dur = R.t + .7; } }
+
+function withReactions(P, dt) {
+  const Q = { ...P, eyeMul: 1, hop: 0, extraTilt: 0, kickL: 0, kickR: 0, shakeX: 0 };
+  let wTarget = 0;
+  if (R.kind) {
+    R.t += dt;
+    const left = R.dur - R.t;
+    if (!R.sustain && left <= 0) R.kind = null;
+    else wTarget = R.sustain ? 1 : Math.min(1, left / .35);
+  }
+  R.w = lerp(R.w, wTarget, 1 - Math.exp(-dt * 14));
+  const w = R.w * R.intensity;
+  for (const key in R.pose) Q[key] = lerp(P[key], R.pose[key], w);
+
+  const d = R.def, t = R.t, env = R.kind && R.dur ? Math.max(0, 1 - t / R.dur) : (R.kind ? 1 : 0);
+  if (R.kind) {
+    if (d.hop) Q.hop = -Math.sin(Math.PI * Math.min(1, t / .35)) * 14 * R.intensity * (t < .35);
+    if (d.startle) {
+      const c = t < .1 ? 1 - .45 * t / .1 : t < .25 ? .55 + .7 * (t - .1) / .15 : 1.25 - .25 * Math.min(1, (t - .25) / .2);
+      Q.eyeMul = 1 + (c - 1) * R.intensity;
+    }
+    if (d.shake) { Q.extraTilt = Math.sin(t * 38) * 5 * env * R.intensity; Q.shakeX = Math.sin(t * 30) * 4 * env * R.intensity; }
+    if (d.wobble) Q.extraTilt = Math.sin(t * 7) * 10 * env;
+    if (d.kick) {
+      const v = t < .5 ? Math.sin(t * Math.PI / .2) * 26 * (1 - t / .5) * R.intensity : 0;
+      if (d.kick < 0) Q.kickL = -Math.abs(v); else Q.kickR = Math.abs(v);
+    }
+  }
+  const follow = R.kind && d.follow && touch.down ? Math.max(-10, Math.min(10, (touch.x - 240) / 12)) : 0;
+  petTilt = lerp(petTilt, follow, 1 - Math.exp(-dt * 8));
+  Q.extraTilt += petTilt * R.w;
+  if (R.kind === 'pet' && R.w > .5 && time - R.heartT > .9) { R.heartT = time; spawnHearts(1); }
+  return Q;
+}
+
+// --- hit testing in SVG coordinates, using the current pose
+function toSvg(e) {
+  const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+  return pt.matrixTransform(svg.getScreenCTM().inverse());
+}
+function nearSegment(px, py, ax, ay, bx, by, r) {
+  const vx = bx - ax, vy = by - ay, u = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy)));
+  return Math.hypot(px - ax - u * vx, py - ay - u * vy) < r;
+}
+function regionAt(x, y) {
+  const by = P.bodyY, hy = P.bodyY + P.headY;
+  for (const [name, px, ang] of [['earL', 156, P.earL], ['earR', 324, P.earR]]) {
+    const a = ang * Math.PI / 180, ax = px, ay = 90 + hy;
+    if (nearSegment(x, y, ax, ay, ax + Math.sin(a) * 58, ay - Math.cos(a) * 58, 19) && !(x > 128 && x < 352 && y > 70 + hy && y < 220 + hy)) return name;
+  }
+  if (x > 155 && x < 325 && y > 98 + hy && y < 196 + hy) return 'eye';
+  if (x > 128 && x < 352 && y > 70 + hy && y < 220 + hy) return 'head';
+  if (x > 132 && x < 348 && y > 212 + by && y < 356 + by) return 'body';
+  return 'none';
+}
+
+svg.addEventListener('pointerdown', e => {
+  svg.setPointerCapture(e.pointerId);
+  const p = toSvg(e);
+  touch = { down: true, x: p.x, y: p.y, sx: p.x, sy: p.y, t0: time, region: regionAt(p.x, p.y), moved: false, mode: null };
+  fx = { x: p.x, y: p.y, t: time };
+  $('demo').checked = false;
+});
+svg.addEventListener('pointermove', e => {
+  if (!touch.down) return;
+  const p = toSvg(e); touch.x = p.x; touch.y = p.y;
+  if (!touch.moved && Math.hypot(p.x - touch.sx, p.y - touch.sy) > 10) touch.moved = true;
+  if (touch.moved && !touch.mode && (touch.region === 'head' || touch.region === 'eye')) { touch.mode = 'pet'; react('pet'); }
+});
+function endTouch() {
+  if (!touch.down) return;
+  touch.down = false;
+  gaze = { x: touch.x, y: touch.y, until: Math.max(gaze.until, time + .6) };
+  if (touch.mode) { releaseSustain(); return; }
+  if (touch.moved) return;                       // a drag off the head: only the gaze followed
+  const r = touch.region, at = { x: touch.x, y: touch.y };
+  if (r === 'eye') {
+    boops = boops.filter(b => time - b < 2).concat(time);
+    if (boops.length >= 3 && op !== 'resting') { boops = []; react('dizzy'); } else react('boop');
+  } else if (r === 'head') react('pat');
+  else if (r === 'body') react('tickle');
+  else if (r === 'earL' || r === 'earR') react(r);
+  else react('look', at);
+}
+svg.addEventListener('pointerup', endTouch);
+svg.addEventListener('pointercancel', endTouch);
+
+function checkLongPress() {
+  if (touch.down && !touch.moved && !touch.mode && time - touch.t0 > .55 && (touch.region === 'head' || touch.region === 'eye')) {
+    touch.mode = 'hold'; react('hold');
+  }
+}
+
+// --- little overlays: hearts, "!", touch ripple
+for (let i = 0; i < 6; i++) {
+  const h = document.createElementNS(SVGNS, 'path');
+  h.setAttribute('d', 'M0 3 C0 -1 -6 -3 -8 1 C-10 5 -4 9 0 12 C4 9 10 5 8 1 C6 -3 0 -1 0 3 Z');
+  h.setAttribute('fill', '#ff7a8a'); h.setAttribute('opacity', 0);
+  $('hearts').appendChild(h); hearts.push({ el: h, t0: -9, x: 0, y: 0 });
+}
+function spawnHearts(n) {
+  const top = 64 + P.bodyY + P.headY;
+  for (let i = 0; i < n; i++) {
+    const h = hearts.reduce((a, b) => (a.t0 < b.t0 ? a : b));
+    Object.assign(h, { t0: time + i * .18, x: 240 + rand(-60, 60), y: top });
+  }
+}
+function drawOverlays() {
+  hearts.forEach(h => {
+    const q = (time - h.t0) / 1.3;
+    if (q < 0 || q > 1) { h.el.setAttribute('opacity', 0); return; }
+    h.el.setAttribute('transform', `translate(${h.x + Math.sin(q * 6) * 6} ${h.y - q * 60}) scale(${1.3 - .3 * q})`);
+    h.el.setAttribute('opacity', Math.sin(Math.PI * q));
+  });
+  const qe = (time - exclaimT) / .9, ex = $('exclaim');
+  ex.setAttribute('opacity', qe >= 0 && qe < 1 ? Math.sqrt(Math.sin(Math.PI * qe)) * R.intensity : 0);
+  ex.setAttribute('transform', `translate(346 ${70 + P.bodyY + P.headY}) scale(${.6 + .4 * Math.min(1, Math.max(0, qe) * 4)})`);
+  const qr = (time - fx.t) / .45, rp = $('ripple');
+  rp.setAttribute('cx', fx.x); rp.setAttribute('cy', fx.y);
+  rp.setAttribute('r', 6 + 26 * Math.min(1, Math.max(0, qr)));
+  rp.setAttribute('opacity', qr >= 0 && qr < 1 ? .45 * (1 - qr) : 0);
+}
+function logTouch(msg) { $('touchlog').textContent = 'toque: ' + msg; }
+
+
+
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now; time += dt;
+
+  if ($('demo').checked && time >= demoNext) {
+    const [o, e] = DEMO[demoIdx % DEMO.length]; demoIdx++;
+    setState(o, e || 'neutral'); demoNext = time + 3.6;
+  }
+
+  // ease every pose number toward its target
+  const k = 1 - Math.exp(-dt * 5);
+  for (const key in T) {
+    if (key === 'col') P.col = P.col.map((c, i) => lerp(c, T.col[i], k));
+    else P[key] = lerp(P[key], T[key], k);
+  }
+  checkLongPress();
+  const Q = withReactions(P, dt);
+  bobPh += dt * Q.bobSpd; wagPh += dt * Q.wagSpd;
+  const bob = -Math.sin(bobPh * 2 * Math.PI) * Q.bobAmp;
+  const wag = Math.sin(wagPh * 2 * Math.PI) * Q.wagAmp;
+
+  // eye saccades
+  if (time > eye.next) {
+    if (Q.sacc > .05) { const s = Math.min(1.4, Q.sacc); eye.tx = rand(-14, 14) * s; eye.ty = rand(-5, 5) * s; }
+    else { eye.tx = 0; eye.ty = 0; }
+    eye.next = time + rand(1.2, 4) / Math.max(Q.sacc, .35);
+  }
+  if (Q.sacc < .05) { eye.tx = 0; eye.ty = 0; }
+  if ((touch.down || time < gaze.until) && op !== 'offline' && op !== 'resting' && R.kind !== 'hold') {
+    const gx = touch.down ? touch.x : gaze.x, gy = touch.down ? touch.y : gaze.y;
+    eye.tx = Math.max(-16, Math.min(16, (gx - 240) / 8)); eye.ty = Math.max(-6, Math.min(6, (gy - 150) / 16));
+  }
+  const ke = 1 - Math.exp(-dt * 14);
+  eye.x = lerp(eye.x, eye.tx, ke); eye.y = lerp(eye.y, eye.ty, ke);
+
+  // blinks (sometimes double)
+  let blinkF = 1;
+  if (blink.t >= 0) {
+    blink.t += dt; const d = .16;
+    if (blink.t < d) blinkF = Math.max(.06, 1 - Math.sin(Math.PI * blink.t / d));
+    else { blink.t = -1; blink.next = time + (Math.random() < .2 ? .12 : rand(2.5, 6)); }
+  } else if (time > blink.next && blinkAllowed()) blink.t = 0;
+
+  // ear twitch in idle
+  let twL = 0, twR = 0;
+  if (twitch.t >= 0) {
+    twitch.t += dt; const v = Math.sin(Math.PI * Math.min(1, twitch.t / .28)) * 14;
+    if (twitch.side > 0) twR = v; else twL = -v;
+    if (twitch.t > .28) { twitch.t = -1; twitch.next = time + rand(5, 11); }
+  } else if (time > twitch.next && op === 'idle' && expr !== 'tired') { twitch.t = 0; twitch.side = Math.random() < .5 ? -1 : 1; }
+
+  // speech envelope
+  const gate = Math.sin(time * .9) > -.55 ? 1 : .12;
+  const rawAmp = Q.speaking * gate * (.5 + .5 * Math.sin(time * 11.3)) * (.6 + .4 * Math.sin(time * 4.1 + 1));
+  amp = lerp(amp, rawAmp, 1 - Math.exp(-dt * 20));
+
+  // -------- apply
+  $('shadow').setAttribute('rx', 125 + Q.bodyY * .35);
+  const legT = s => `translate(0 ${410 * (1 - s)}) scale(1 ${s})`;
+  $('frontLegs').setAttribute('transform', legT(Q.legS));
+  $('backLegs').setAttribute('transform', legT(Q.legS));
+  $('posture').setAttribute('transform', `translate(${Q.shakeX} ${Q.bodyY + bob + Q.hop})`);
+  const tilt = Q.tilt + Q.extraTilt + Q.thinking * 6 * Math.sin(time * 1.6) + eye.x * .12;
+  $('head').setAttribute('transform', `translate(0 ${Q.headY}) rotate(${tilt} 240 222)`);
+  $('earL').setAttribute('transform', `rotate(${Q.earL + twL + Q.kickL} 156 90)`);
+  $('earR').setAttribute('transform', `rotate(${Q.earR + twR + Q.kickR} 324 90)`);
+  $('tail').setAttribute('transform', `rotate(${Q.tailBase + wag} 330 262)`);
+
+  const eyeCol = rgb(Q.col);
+  const s = Q.eyeS * Q.eyeMul * (1 + .12 * amp);
+  $('eyeLook').setAttribute('transform', `translate(${eye.x} ${eye.y + Q.eyeYoff})`);
+  $('eyeScale').setAttribute('transform', `translate(240 147) scale(${s} ${s * Q.eyeOpen * blinkF}) translate(-240 -147)`);
+  $('eyeCore').setAttribute('fill', eyeCol);
+  $('eyeCore').setAttribute('opacity', 1 - Q.offlineX);
+  $('eyeHi').setAttribute('opacity', (1 - Q.offlineX) * .85 * (1 - Q.thinking));
+  $('eyeX').setAttribute('opacity', Q.offlineX);
+  $('cheek').setAttribute('cy', Q.cheekY);
+  $('lid').setAttribute('y', Q.lidY - 100);
+
+  const ph = (time * .9) % 1;
+  $('ring').setAttribute('r', 28 + 26 * ph);
+  $('ring').setAttribute('stroke', eyeCol);
+  $('ring').setAttribute('opacity', Q.ring * (1 - ph) * .9);
+
+  $('dots').setAttribute('opacity', Q.thinking);
+  $('dots').setAttribute('fill', eyeCol);
+  $('dots').setAttribute('transform', `rotate(${time * 220} 240 147)`);
+
+  $('bars').setAttribute('opacity', Q.speaking);
+  barEls.forEach((b, i) => {
+    const h = 3 + 13 * amp * (.45 + .55 * Math.abs(Math.sin(time * 13 + i * 1.7)));
+    b.setAttribute('y', 186 - h / 2); b.setAttribute('height', h); b.setAttribute('fill', eyeCol);
+  });
+
+  // chest panel: a tiny status bar driven by the operational state
+  const target = [0, 0, 0, 0, 0]; let segCol = TEAL;
+  if (op === 'speaking') for (let i = 0; i < 5; i++) target[i] = amp * 5.5 > i ? 1 : .08;
+  else if (op === 'listening') target.fill(.45 + .35 * Math.sin(time * 4));
+  else if (op === 'thinking') for (let i = 0; i < 5; i++) target[i] = Math.max(.08, Math.cos((time * 6 - i) % (2 * Math.PI)) ** 8);
+  else if (op === 'resting') { target.fill(.04); target[2] = .15 + .25 * (.5 + .5 * Math.sin(time * 1.2)); }
+  else if (op === 'charging') { const n = Math.floor((time * 1.4) % 6); for (let i = 0; i < 5; i++) target[i] = i < n ? .9 : .08; segCol = AMBER; }
+  else if (op === 'low_battery') { target.fill(.04); target[0] = Math.sin(time * 4) > 0 ? 1 : .15; segCol = [255, 106, 85]; }
+  else if (op === 'offline') target.fill(.05);
+  else for (let i = 0; i < 5; i++) target[i] = .12 + .55 * Math.max(0, Math.cos(time * 1.3 - i * .9)) ** 6;
+  if (R.kind === 'tickle' && R.w > .3) for (let i = 0; i < 5; i++) { const q = R.t * 9 - i; target[i] = q > 0 && q < 1.4 ? 1 : (q > 5 && q < 6.4 ? .8 : target[i]); }
+  segEls.forEach((r, i) => {
+    segLvl[i] = lerp(segLvl[i], target[i], 1 - Math.exp(-dt * 18));
+    r.setAttribute('fill', rgb(segCol)); r.setAttribute('opacity', segLvl[i]);
+  });
+
+  // overlays
+  const z = $('zzz'); z.setAttribute('opacity', Q.zzz);
+  [...z.children].forEach((el, i) => {
+    const q = (time * .35 + i / 3) % 1;
+    el.setAttribute('x', 318 + i * 14 + q * 18); el.setAttribute('y', 120 - q * 70 - i * 6);
+    el.setAttribute('opacity', Math.sin(Math.PI * q));
+  });
+  $('bolt').setAttribute('opacity', Q.bolt * (.65 + .35 * Math.sin(time * 3)));
+  $('batt').setAttribute('opacity', Q.batt * (Math.sin(time * 4) > 0 ? 1 : .3));
+  $('wifi').setAttribute('opacity', Q.wifi * .85);
+  const wv = q => Q.waves * Math.max(0, Math.sin((time * 2.2 - q) * Math.PI));
+  ['wl1', 'wr1'].forEach(id => $(id).setAttribute('opacity', wv(0)));
+  ['wl2', 'wr2'].forEach(id => $(id).setAttribute('opacity', wv(.35)));
+
+  const flicker = Q.offlineX > .5 && Math.random() < .04 ? .6 : 1;
+  $('fido').style.filter = `grayscale(${Q.gray}) brightness(${Q.dim * flicker})`;
+
+  drawOverlays();
+  requestAnimationFrame(frame);
+}
+
+setState('idle', 'neutral');
+$('demo').checked = true;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

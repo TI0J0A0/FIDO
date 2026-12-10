@@ -26,6 +26,7 @@ from uuid import uuid4
 from fido.core.clock import ensure_utc
 from fido.core.contracts import ChatMessage, Frozen, Role
 from fido.core.events import Event
+from fido.core.interests import Interest, InterestRules, decayed
 from fido.core.personality import CoreState, Transition
 
 MIGRATION_NAME = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
@@ -373,6 +374,102 @@ class SQLiteRepository:
                 return None
             self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         return self._memory(row)
+
+    # ------------------------------------------------------------------ interests
+
+    @staticmethod
+    def _interest(row: sqlite3.Row, now: datetime, rules: InterestRules) -> Interest:
+        updated = datetime.fromisoformat(row["updated_at"])
+        return Interest(
+            topic=row["topic"],
+            weight=decayed(row["weight"], updated, now, rules),
+            updated_at=updated,
+            first_seen_at=datetime.fromisoformat(row["first_seen_at"]),
+            conversation_sessions=row["conversation_sessions"],
+            discoveries=row["discoveries"],
+            provenance=row["provenance"],
+        )
+
+    def bump_interest(
+        self,
+        topic: str,
+        *,
+        increment: float,
+        now: datetime,
+        rules: InterestRules,
+        provenance: str,
+        session_id: str | None = None,
+        discovery: bool = False,
+    ) -> bool:
+        """Decay the stored weight to `now`, then add `increment`.
+
+        Conversation bumps (session_id given) count at most once per session.
+        Returns False when skipped for that reason.
+        """
+        with self.transaction():
+            row = self._conn.execute("SELECT * FROM interests WHERE topic = ?", (topic,)).fetchone()
+            if row is None:
+                self._conn.execute(
+                    "INSERT INTO interests (topic, weight, updated_at, first_seen_at, "
+                    "conversation_sessions, discoveries, last_session_id, provenance) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        topic,
+                        increment,
+                        _iso(now),
+                        _iso(now),
+                        0 if discovery else 1,
+                        1 if discovery else 0,
+                        None if discovery else session_id,
+                        provenance,
+                    ),
+                )
+                return True
+            if not discovery and session_id is not None and row["last_session_id"] == session_id:
+                return False
+            weight = decayed(row["weight"], datetime.fromisoformat(row["updated_at"]), now, rules)
+            self._conn.execute(
+                "UPDATE interests SET weight = ?, updated_at = ?, provenance = ?, "
+                "conversation_sessions = conversation_sessions + ?, "
+                "discoveries = discoveries + ?, "
+                "last_session_id = COALESCE(?, last_session_id) WHERE topic = ?",
+                (
+                    weight + increment,
+                    _iso(now),
+                    provenance,
+                    0 if discovery else 1,
+                    1 if discovery else 0,
+                    None if discovery else session_id,
+                    topic,
+                ),
+            )
+            return True
+
+    def list_interests(self, now: datetime, rules: InterestRules) -> list[Interest]:
+        """All tracked topics with weights decayed to `now`, strongest first."""
+        with self.transaction():
+            rows = self._conn.execute("SELECT * FROM interests").fetchall()
+        items = [self._interest(r, now, rules) for r in rows]
+        return sorted(items, key=lambda i: (-i.weight, i.topic))
+
+    def prune_interests(self, now: datetime, rules: InterestRules) -> int:
+        """Drop faded topics and keep at most `max_topics`. Returns rows deleted."""
+        with self.transaction():
+            items = self.list_interests(now, rules)
+            doomed = [i.topic for i in items[rules.max_topics :]]
+            doomed += [i.topic for i in items[: rules.max_topics] if i.weight < rules.prune_below]
+            self._conn.executemany("DELETE FROM interests WHERE topic = ?", [(t,) for t in doomed])
+        return len(doomed)
+
+    def forget_interest(self, topic: str) -> bool:
+        with self.transaction():
+            cur = self._conn.execute("DELETE FROM interests WHERE topic = ?", (topic,))
+        return cur.rowcount == 1
+
+    def reset_interests(self) -> int:
+        with self.transaction():
+            cur = self._conn.execute("DELETE FROM interests")
+        return cur.rowcount
 
     # ------------------------------------------------------------------ state & events
 

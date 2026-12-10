@@ -16,6 +16,7 @@ from fido import MILESTONE, __version__
 from fido.config import ConfigError, load_config
 from fido.core.agent import FidoCore
 from fido.core.identity import IdentityError
+from fido.core.interests import Interest
 from fido.core.personality import CoreState, InvalidEventError, ProcessOutcome
 from fido.memory.repository import StorageError
 from fido.observability import configure_logging
@@ -32,6 +33,9 @@ Commands (owner actions, never sent to the model):
   /forget <memory_id>           delete a memory and its edit history
   /history <memory_id>          edit history of a memory
   /export [full]                owner-only JSON export (full = + messages and events)
+  /interests                    topics FIDO is curious about, with weights and origin
+  /interests forget <topic>     drop one topic
+  /interests reset              drop all topics (asks for confirmation)
   /events [n]                   recent events with reasons and value changes (default 10)
   /usage                        provider spend vs. budget caps, and recent calls
   /context <message>            which memories that message would send to the model, and why
@@ -114,6 +118,8 @@ class CommandLoop:
                     self._history(arg)
                 case "export":
                     self._export(arg)
+                case "interests":
+                    self._interests(arg)
                 case "events":
                     self._events(arg)
                 case "usage":
@@ -225,6 +231,53 @@ class CommandLoop:
             f"Exported {summary} to {path} (owner-only, plaintext). Keep it private: "
             "/forget does not change exports."
         )
+
+    def _interests(self, arg: str) -> None:
+        action, _, rest = arg.partition(" ")
+        action, rest = action.lower(), rest.strip()
+        if action == "forget" and rest:
+            removed = self.core.forget_interest(rest)
+            self.out(f"Forgot topic {rest!r}." if removed else f"No topic {rest!r} tracked.")
+            return
+        if action == "reset":
+            count = len(self.core.interests())
+            if rest.lower() != "yes":
+                self.out(f"This drops all {count} tracked topics. Type: /interests reset yes")
+                return
+            self.out(f"Dropped {self.core.reset_interests()} topics. Curiosity starts fresh.")
+            return
+        if action:
+            self.out("Usage: /interests | /interests forget <topic> | /interests reset")
+            return
+
+        rules = self.core.interest_rules
+        items = self.core.interests()
+        if not items:
+            learning = "on" if self.core.config.interest_learning else "OFF"
+            self.out(f"No topics yet (learning from conversation: {learning}).")
+            return
+        promoted = [i for i in items if i.is_interest(rules)]
+        emerging = [i for i in items if not i.is_interest(rules)]
+        self.out(
+            f"Interests (weight >= {rules.promote_threshold:g}; the top "
+            f"{rules.context_limit} go into context; half-life {rules.half_life_days:g} days):"
+        )
+        for i in promoted or []:
+            self.out(f"  {i.topic:<24} {i.weight:5.2f}  {self._interest_origin(i)}")
+        if not promoted:
+            self.out("  (none yet)")
+        if emerging:
+            shown = ", ".join(f"{i.topic} {i.weight:.1f}" for i in emerging[:10])
+            more = f" (+{len(emerging) - 10} more)" if len(emerging) > 10 else ""
+            self.out(f"Emerging (not sent to the model): {shown}{more}")
+
+    def _interest_origin(self, i: Interest) -> str:
+        parts = []
+        if i.conversation_sessions:
+            parts.append(f"{i.conversation_sessions} session(s)")
+        if i.discoveries:
+            parts.append(f"{i.discoveries} discovery(ies)")
+        return f"[{', '.join(parts)}; last: {i.provenance}]"
 
     def _events(self, arg: str) -> None:
         try:

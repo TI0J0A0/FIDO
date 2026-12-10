@@ -6,8 +6,9 @@ from fido.cli import CommandLoop
 from fido.config import FidoConfig, load_config
 from fido.core.agent import FidoCore
 from fido.core.clock import FixedClock
+from fido.core.text import tokenize
 from fido.memory.repository import MemoryRecord
-from fido.memory.retrieval import select_memories, tokenize
+from fido.memory.retrieval import select_memories
 from tests.test_agent import RecordingProvider
 
 T0 = datetime(2026, 12, 1, tzinfo=UTC)

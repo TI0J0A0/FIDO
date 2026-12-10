@@ -56,6 +56,13 @@ class ChatMessage(Frozen):
     content: str
 
 
+class InterestItem(Frozen):
+    """A topic FIDO has become curious about (derived, decaying; untrusted data)."""
+
+    topic: str
+    weight: float
+
+
 class MemoryItem(Frozen):
     """An owner-approved memory as presented to a provider (untrusted data)."""
 
@@ -83,6 +90,7 @@ class ContextBundle(Frozen):
     local_time: str
     state: StateSummary
     memories: tuple[MemoryItem, ...] = ()
+    interests: tuple[InterestItem, ...] = ()
 
 
 class ProviderRequest(Frozen):

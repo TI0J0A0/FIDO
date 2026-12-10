@@ -35,6 +35,7 @@ from fido.core.contracts import (
     ContextBundle,
     Expression,
     Frozen,
+    InterestItem,
     Language,
     MemoryItem,
     OperationalState,
@@ -45,8 +46,14 @@ from fido.core.contracts import (
     StateSummary,
     TurnResult,
 )
-from fido.core.events import Event, EventSource, EventType, new_event
+from fido.core.events import Event, EventSource, EventType, InterestPayload, new_event
 from fido.core.identity import Identity, load_identity
+from fido.core.interests import (
+    Interest,
+    InterestRules,
+    conversation_topics,
+    normalize_topic,
+)
 from fido.core.personality import (
     CoreState,
     PersonalityEngine,
@@ -175,6 +182,7 @@ class FidoCore:
             max_calls_per_day=config.budget_max_calls_per_day,
         )
         self.engine = PersonalityEngine(repository, clock, identity.baseline, rules)
+        self.interest_rules = InterestRules()
         self.engine.ensure_initialized()
         self._system_instructions = build_system_instructions(identity)
         self.session_id = repository.start_session(provider.name, clock.now())
@@ -229,6 +237,7 @@ class FidoCore:
             state = self.engine.preview()
             all_memories = self.repo.list_memories()
             history = self.repo.recent_messages(self.session_id, self.config.history_limit)
+            interests = self.active_interests(now)
         except StorageError as exc:
             log_event("turn.failed", request_id=request_id, error="storage_error")
             return self._failure(request_id, default_lang, "storage_error", _storage_msg(exc))
@@ -247,6 +256,9 @@ class FidoCore:
                 local_time=now.astimezone(self.timezone).isoformat(timespec="minutes"),
                 state=self._summary(state, visual),
                 memories=tuple(MemoryItem(id=m.id, key=m.key, value=m.value) for m in memories),
+                interests=tuple(
+                    InterestItem(topic=i.topic, weight=round(i.weight, 2)) for i in interests
+                ),
             ),
             history=tuple(history),
             user_input=text,
@@ -332,6 +344,8 @@ class FidoCore:
                     )
                 )
                 self.repo.prune_messages(self.config.max_stored_messages)
+                if self.config.interest_learning:
+                    self._learn_from_message(text, now)
         except StorageError as exc:
             log_event("turn.failed", request_id=request_id, error="storage_error")
             return self._failure(request_id, language, "storage_error", _storage_msg(exc))
@@ -534,7 +548,19 @@ class FidoCore:
         return record
 
     def submit_event(self, event: Event) -> ProcessOutcome:
-        outcome = self.engine.process(event)
+        with self.repo.transaction():  # personality change + interest bump: all or nothing
+            outcome = self.engine.process(event)
+            if outcome.applied and event.type == EventType.INTEREST_DISCOVERY:
+                payload = event.typed_payload()
+                assert isinstance(payload, InterestPayload)
+                self.repo.bump_interest(
+                    normalize_topic(payload.topic),
+                    increment=self.interest_rules.discovery_increment,
+                    now=self.clock.now(),
+                    rules=self.interest_rules,
+                    provenance=f"discovery: {payload.provenance}",
+                    discovery=True,
+                )
         log_event(
             "event.processed",
             event_id=event.event_id,
@@ -566,6 +592,40 @@ class FidoCore:
             {"topic": topic, "provenance": "owner simulation via CLI (unverified)"},
         )
 
+    # ------------------------------------------------------------------ interests
+
+    def _learn_from_message(self, text: str, now: datetime) -> None:
+        for topic in sorted(conversation_topics(text, self.interest_rules)):
+            self.repo.bump_interest(
+                topic,
+                increment=self.interest_rules.conversation_increment,
+                now=now,
+                rules=self.interest_rules,
+                provenance="recurring word in owner's messages",
+                session_id=self.session_id,
+            )
+        self.repo.prune_interests(now, self.interest_rules)
+
+    def interests(self) -> list[Interest]:
+        return self.repo.list_interests(self.clock.now(), self.interest_rules)
+
+    def active_interests(self, now: datetime | None = None) -> list[Interest]:
+        """Promoted interests that go into the model's context, strongest first."""
+        items = self.repo.list_interests(now or self.clock.now(), self.interest_rules)
+        promoted = [i for i in items if i.is_interest(self.interest_rules)]
+        return promoted[: self.interest_rules.context_limit]
+
+    def forget_interest(self, topic: str) -> bool:
+        removed = self.repo.forget_interest(normalize_topic(topic))
+        if removed:
+            log_event("interest.forgotten")
+        return removed
+
+    def reset_interests(self) -> int:
+        count = self.repo.reset_interests()
+        log_event("interests.reset", count=count)
+        return count
+
     # ------------------------------------------------------------------ inspection
 
     def memory_history(self, memory_id: str) -> tuple[MemoryRecord | None, list[MemoryRevision]]:
@@ -593,12 +653,13 @@ class FidoCore:
             for m in memories
         ]
         data["state"] = self.engine.preview().model_dump(mode="json")
+        data["interests"] = [i.model_dump(mode="json") for i in self.interests()]
         data["usage"] = {
             "today_micro_usd": spend.today_micro,
             "month_micro_usd": spend.month_micro,
             "calls_today": spend.calls_today,
         }
-        counts = {"memories": len(memories)}
+        counts = {"memories": len(memories), "interests": len(data["interests"])}
         if scope == "full":
             data["messages"] = self.repo.all_messages()
             events = self.repo.recent_events(max(1, self.repo.count_events()))
