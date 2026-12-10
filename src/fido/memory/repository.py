@@ -1,4 +1,4 @@
-"""SQLite repository: sessions, messages, memories, personality state, events.
+"""SQLite repository: sessions, messages, memories, personality state, events, usage.
 
 Design notes for study:
 - `isolation_level=None` turns off Python's implicit transactions; we issue
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from fido.core.clock import ensure_utc
 from fido.core.contracts import ChatMessage, Frozen, Role
 from fido.core.events import Event
 from fido.core.personality import CoreState, Transition
@@ -50,6 +51,22 @@ class EventRecord(Frozen):
     rule_version: str
     before: CoreState | None
     after: CoreState
+
+
+class UsageRecord(Frozen):
+    id: str
+    request_id: str
+    provider: str
+    model: str
+    billable: bool
+    status: Literal["reserved", "completed", "failed"]
+    created_at: datetime
+    reserved_micro_usd: int
+    input_tokens: int | None
+    output_tokens: int | None
+    cost_micro_usd: int | None
+    cost_basis: Literal["reported_usage", "reservation"] | None
+    pricing_ref: str | None
 
 
 def _iso(value: datetime) -> str:
@@ -372,3 +389,116 @@ class SQLiteRepository:
     def count_events(self) -> int:
         with self.transaction():
             return self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+    # ------------------------------------------------------------------ usage accounting
+
+    @staticmethod
+    def _usage(row: sqlite3.Row) -> UsageRecord:
+        return UsageRecord(
+            id=row["id"],
+            request_id=row["request_id"],
+            provider=row["provider"],
+            model=row["model"],
+            billable=bool(row["billable"]),
+            status=row["status"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            reserved_micro_usd=row["reserved_micro_usd"],
+            input_tokens=row["input_tokens"],
+            output_tokens=row["output_tokens"],
+            cost_micro_usd=row["cost_micro_usd"],
+            cost_basis=row["cost_basis"],
+            pricing_ref=row["pricing_ref"],
+        )
+
+    def reserve_usage(
+        self,
+        *,
+        request_id: str,
+        session_id: str | None,
+        provider: str,
+        model: str,
+        billable: bool,
+        est_input_tokens: int,
+        reserved_output_tokens: int,
+        reserved_micro_usd: int,
+        pricing_ref: str | None,
+        now: datetime,
+    ) -> str:
+        usage_id = "u-" + uuid4().hex[:12]
+        with self.transaction():
+            self._conn.execute(
+                "INSERT INTO usage_records (id, request_id, session_id, provider, model, "
+                "billable, status, created_at, est_input_tokens, reserved_output_tokens, "
+                "reserved_micro_usd, pricing_ref) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?)",
+                (
+                    usage_id,
+                    request_id,
+                    session_id,
+                    provider,
+                    model,
+                    int(billable),
+                    _usage_ts(now),
+                    est_input_tokens,
+                    reserved_output_tokens,
+                    reserved_micro_usd,
+                    pricing_ref,
+                ),
+            )
+        return usage_id
+
+    def finalize_usage(
+        self,
+        usage_id: str,
+        *,
+        status: Literal["completed", "failed"],
+        input_tokens: int | None,
+        output_tokens: int | None,
+        cost_micro_usd: int,
+        cost_basis: Literal["reported_usage", "reservation"],
+        now: datetime,
+    ) -> None:
+        with self.transaction():
+            cur = self._conn.execute(
+                "UPDATE usage_records SET status = ?, completed_at = ?, input_tokens = ?, "
+                "output_tokens = ?, cost_micro_usd = ?, cost_basis = ? "
+                "WHERE id = ? AND status = 'reserved'",
+                (
+                    status,
+                    _usage_ts(now),
+                    input_tokens,
+                    output_tokens,
+                    cost_micro_usd,
+                    cost_basis,
+                    usage_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise StorageError(f"usage record {usage_id} is not an open reservation")
+
+    def usage_totals(self, since: datetime) -> tuple[int, int]:
+        """(µUSD spent or still reserved, number of calls) since `since` (inclusive).
+
+        Open reservations count at their reserved amount: a crash mid-call must not
+        make money disappear from the books.
+        """
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_micro_usd "
+                "ELSE cost_micro_usd END), 0), COUNT(*) FROM usage_records WHERE created_at >= ?",
+                (_usage_ts(since),),
+            ).fetchone()
+        return int(row[0]), int(row[1])
+
+    def recent_usage(self, limit: int = 10) -> list[UsageRecord]:
+        with self.transaction():
+            rows = self._conn.execute(
+                "SELECT * FROM usage_records ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._usage(r) for r in rows]
+
+
+def _usage_ts(value: datetime) -> str:
+    """Fixed-width UTC timestamp so string comparison == time comparison."""
+    return ensure_utc(value).isoformat(timespec="microseconds")

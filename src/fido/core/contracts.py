@@ -93,6 +93,9 @@ class ProviderRequest(Frozen):
     user_input: str
     timeout_seconds: float = Field(gt=0, le=120)
     max_output_chars: int = Field(gt=0, le=20_000)
+    # Hard cap the adapter must pass to the vendor API. The budget reserves cost for
+    # all of it, so it must also cover any hidden "thinking" tokens the vendor bills.
+    max_output_tokens: int = Field(default=1024, gt=0, le=32_000)
 
 
 class Usage(Frozen):

@@ -30,11 +30,16 @@ Provider SDKs (M1), FastAPI (M5), and audio libraries (M3) will live at the edge
 3. **Retrieve** a bounded context: up to 20 owner-approved memories and the last 12 messages of this session.
 4. **Assemble** a `ProviderRequest`. Trusted `system_instructions` are built from
    `identity.json`. An untrusted `ContextBundle` carries memories, state, and time.
-5. **Call** the provider. It cannot write to storage or change state.
-6. **Validate** the output. Wrong type, blank, oversized, or exceptions produce a `[fallback]` result, and nothing is saved.
-7. **Persist atomically**: user message + assistant message + `conversation.completed`
-   event + new state + pruning all happen in **one SQLite transaction**. Any storage error rolls back all of it.
-8. **Return** a `TurnResult`: reply, language, expression, operational state, and a `simulated` flag.
+5. **Budget gate** (`policy/budget.py`): estimate input tokens (2 chars/token, pessimistic) plus the
+   full `max_output_tokens` cap. Refuse if the price is unknown or any cap would be exceeded;
+   otherwise insert a `reserved` usage row and **commit it before the call**.
+6. **Call** the provider. It cannot write to storage or change state. On any failure the usage
+   row is settled as `failed` and keeps its full reservation (the call may still be billed).
+7. **Validate** the output. Wrong type, blank, oversized, or exceptions produce a `[fallback]` result, and nothing is saved.
+8. **Persist atomically**: user message + assistant message + `conversation.completed`
+   event + new state + pruning + usage settlement (cost from reported tokens, or the
+   reservation when usage is missing) all happen in **one SQLite transaction**. Any storage error rolls back all of it.
+9. **Return** a `TurnResult`: reply, language, expression, operational state, and a `simulated` flag.
 
 ## Event-driven personality
 
@@ -60,7 +65,7 @@ Event ──► recover(state, now) ──► apply_effect(state, event) ──�
 - **Visual state:** operational state comes first (charging > low_battery > resting > idle), then
   the cosmetic expression. A low battery is decided by telemetry, never by simulated energy.
 
-## Storage schema (migration 0001)
+## Storage schema (migrations 0001-0002)
 
 | Table | Purpose |
 |---|---|
@@ -70,3 +75,4 @@ Event ──► recover(state, now) ──► apply_effect(state, event) ──�
 | `memories` | Owner-approved facts (`source='owner_explicit'`); `model_suggestion` reserved for M2 |
 | `personality_state` | Single row: current `CoreState` JSON |
 | `events` | Append-only audit: type, source, reason, rule version, before/after JSON |
+| `usage_records` | (0002) One row per provider call: reserved → completed/failed, tokens, cost in integer µUSD, pricing ref |

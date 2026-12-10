@@ -3,7 +3,7 @@
 | Milestone | Goal | Status |
 |---|---|---|
 | **M0: Birth** | Offline CLI, identity, mock model, SQLite, event-driven personality | **Done (v0.0.1)** |
-| M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | Next |
+| M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | **In progress** (budget done) |
 | M2: Memory evolution | Relevance retrieval, review/edit/export, interests, suggestions | Planned |
 | M3: Digital voice | Mic/speaker on the Mac, cancellation, session limits | Planned |
 | M4: Autonomy | Opt-in scheduler, quiet hours, rate limits | Planned |
@@ -11,9 +11,9 @@
 | M6: Physical integration | ESP32-S3, display, audio, power | Planned |
 | M7: Refinement | Tuning, measurements, regression suite | Planned |
 
-## Recommended M1 plan (proposal, not started)
+## M1 plan
 
-1. **Budget first:** a `usage_records` migration, a pricing config with source URL and date,
+1. **Done (2026-12-09): budget first.** A `usage_records` migration, a pricing config with source URL and date,
    per-request and daily caps (target: USD $10/month), conservative reservation before
    each call, and fail-closed behavior when cost cannot be estimated. Test all of it with the mock.
 2. Pick **one** text provider after checking current official docs for model IDs,

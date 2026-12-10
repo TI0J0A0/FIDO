@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "currency": "USD",
+  "notes": "Rates are USD per 1M tokens. Every billable entry needs source_url and retrieved_at; re-check before trusting. An application-side budget is NOT a provider billing cap: also set limits in the provider console.",
+  "entries": []
+}

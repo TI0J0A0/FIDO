@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from fido.core.contracts import Expression, ProviderRequest, ProviderResponse
+from fido.core.contracts import Expression, ProviderRequest, ProviderResponse, Usage
 
 PREFIX = "[mock]"
 
@@ -48,6 +48,8 @@ def _words(text: str) -> set[str]:
 
 class MockProvider:
     name = "mock"
+    model = "mock-deterministic-1"
+    billable = False
 
     def generate(self, request: ProviderRequest) -> ProviderResponse:
         text = request.user_input.lower()
@@ -113,4 +115,13 @@ class MockProvider:
                 "actually reason about that. A real model arrives in M1."
             )
 
-        return ProviderResponse(text=f"{PREFIX} {reply}", provider_name=self.name, simulated=True)
+        text = f"{PREFIX} {reply}"
+        # Fake but deterministic usage (~4 chars/token) so accounting is exercised offline.
+        prompt_chars = len(request.system_instructions) + len(request.user_input)
+        prompt_chars += sum(len(m.content) for m in request.history)
+        return ProviderResponse(
+            text=text,
+            provider_name=self.name,
+            simulated=True,
+            usage=Usage(input_tokens=prompt_chars // 4, output_tokens=len(text) // 4),
+        )

@@ -55,6 +55,7 @@ you> /events 5
 | `/memories` | List memories with IDs |
 | `/forget <id>` | Delete a memory |
 | `/events [n]` | Event log: what happened, why, and which values changed |
+| `/usage` | Provider spend today/this month vs. budget caps, plus recent calls |
 | `/simulate battery <0-100\|unknown>` | Simulated telemetry (labeled `[SIMULATED]`) |
 | `/simulate charging on\|off` · `/simulate idle` · `/simulate discovery <topic>` | Other simulated events |
 | `/exit` | Quit |
@@ -67,6 +68,12 @@ Environment variables only (`.env` is **not** auto-loaded). See [.env.example](.
 Defaults: provider `mock`, database `data/fido.db`, log `data/fido.log`
 (metadata only), timezone `America/New_York`. Unsupported settings, such as
 `FIDO_PROVIDER=gemini`, are refused at startup with a clear error.
+
+**Budget (M1):** every provider call is checked and a worst-case cost is *reserved* before
+the call. Defaults: $0.05 per request, $0.50 per day, $10 per month, 500 calls per day
+(`FIDO_BUDGET_*`). A billable provider without a verified entry in
+[config/pricing.json](config/pricing.json) is refused (fail closed). The mock is free but
+is still recorded, so `/usage` works offline. This is an app-side guard, not a billing cap.
 
 ## Architecture in 30 seconds
 

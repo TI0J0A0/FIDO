@@ -11,20 +11,28 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from fido.providers import SUPPORTED_PROVIDERS
 
-_PACKAGE_ROOT_IDENTITY = Path(__file__).resolve().parents[2] / "config" / "identity.json"
+_PACKAGE_ROOT_CONFIG = Path(__file__).resolve().parents[2] / "config"
 
 
 class ConfigError(Exception):
     pass
 
 
+def _config_file(name: str) -> Path:
+    local = Path.cwd() / "config" / name
+    return local if local.exists() else _PACKAGE_ROOT_CONFIG / name
+
+
 def default_identity_path() -> Path:
-    local = Path.cwd() / "config" / "identity.json"
-    return local if local.exists() else _PACKAGE_ROOT_IDENTITY
+    return _config_file("identity.json")
+
+
+def default_pricing_path() -> Path:
+    return _config_file("pricing.json")
 
 
 class FidoConfig(BaseModel):
@@ -40,8 +48,21 @@ class FidoConfig(BaseModel):
     memory_context_limit: int = Field(default=20, ge=0, le=200)
     provider_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     max_output_chars: int = Field(default=4000, gt=0, le=20_000)
+    max_output_tokens: int = Field(default=1024, gt=0, le=32_000)
+    # Budget (application-side guard; also set limits in the provider console).
+    pricing_path: Path = Field(default_factory=default_pricing_path)
+    budget_monthly_usd: float = Field(default=10.0, ge=0, le=1000)
+    budget_daily_usd: float = Field(default=0.50, ge=0, le=1000)
+    budget_per_request_usd: float = Field(default=0.05, ge=0, le=100)
+    budget_max_calls_per_day: int = Field(default=500, ge=0, le=100_000)
     # Real network features do not exist in M0. This is a hard "no", not a toggle.
     network_enabled: Literal[False] = False
+
+    @model_validator(mode="after")
+    def _budget_caps_nest(self) -> FidoConfig:
+        if not (self.budget_per_request_usd <= self.budget_daily_usd <= self.budget_monthly_usd):
+            raise ValueError("budget caps must satisfy per_request <= daily <= monthly")
+        return self
 
     @field_validator("timezone")
     @classmethod
@@ -62,6 +83,12 @@ _ENV_MAP = {
     "FIDO_HISTORY_LIMIT": "history_limit",
     "FIDO_MAX_STORED_MESSAGES": "max_stored_messages",
     "FIDO_NETWORK_ENABLED": "network_enabled",
+    "FIDO_MAX_OUTPUT_TOKENS": "max_output_tokens",
+    "FIDO_PRICING_PATH": "pricing_path",
+    "FIDO_BUDGET_MONTHLY_USD": "budget_monthly_usd",
+    "FIDO_BUDGET_DAILY_USD": "budget_daily_usd",
+    "FIDO_BUDGET_PER_REQUEST_USD": "budget_per_request_usd",
+    "FIDO_BUDGET_MAX_CALLS_PER_DAY": "budget_max_calls_per_day",
 }
 
 

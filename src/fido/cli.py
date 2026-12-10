@@ -19,6 +19,7 @@ from fido.core.identity import IdentityError
 from fido.core.personality import CoreState, InvalidEventError, ProcessOutcome
 from fido.memory.repository import StorageError
 from fido.observability import configure_logging
+from fido.policy.budget import BudgetError, format_usd
 from fido.policy.rules import PolicyViolation
 
 HELP = """\
@@ -29,6 +30,7 @@ Commands (owner actions, never sent to the model):
   /memories                     list saved memories
   /forget <memory_id>           delete a memory
   /events [n]                   recent events with reasons and value changes (default 10)
+  /usage                        provider spend vs. budget caps, and recent calls
   /simulate battery <0-100|unknown>   simulated battery telemetry
   /simulate charging on|off            simulated charger
   /simulate idle                       go to resting state
@@ -101,6 +103,8 @@ class CommandLoop:
                     self._forget(arg)
                 case "events":
                     self._events(arg)
+                case "usage":
+                    self._usage()
                 case "simulate":
                     self._simulate(arg)
                 case _:
@@ -189,6 +193,36 @@ class CommandLoop:
                 f"      changes: {_diff(r.before, r.after)}"
             )
 
+    def _usage(self) -> None:
+        u = self.core.usage_summary()
+        lim = u.limits
+        self.out(
+            "Budget (app-side guard; also set limits in the provider console):\n"
+            f"  today : {format_usd(u.today_micro)} of {format_usd(lim.daily_micro)} | "
+            f"calls {u.calls_today}/{lim.max_calls_per_day}\n"
+            f"  month : {format_usd(u.month_micro)} of {format_usd(lim.monthly_micro)}\n"
+            f"  per request cap: {format_usd(lim.per_request_micro)}"
+        )
+        if not u.recent:
+            self.out("No provider calls recorded yet.")
+            return
+        self.out("Recent calls (newest first):")
+        for r in u.recent:
+            if r.status == "reserved":
+                cost = f"{format_usd(r.reserved_micro_usd)} reserved (open)"
+            else:
+                cost = f"{format_usd(r.cost_micro_usd or 0)} ({r.cost_basis})"
+            tokens = (
+                f"{r.input_tokens}/{r.output_tokens} tok"
+                if r.input_tokens is not None and r.output_tokens is not None
+                else "tokens n/a"
+            )
+            free = "" if r.billable else " [not billable]"
+            self.out(
+                f"  {self.core.local_time(r.created_at)}  {r.provider}/{r.model}{free}  "
+                f"{r.status:<9} {tokens}  {cost}"
+            )
+
     def _simulate(self, arg: str) -> None:
         kind, _, value = arg.partition(" ")
         value = value.strip().lower()
@@ -231,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(**({"db_path": args.db} if args.db else {}))
         configure_logging(config.log_path)
         core = FidoCore.create(config)
-    except (ConfigError, IdentityError, StorageError) as exc:
+    except (ConfigError, IdentityError, StorageError, BudgetError) as exc:
         print(f"FIDO could not start: {exc}", file=sys.stderr)
         return 2
 

@@ -6,12 +6,13 @@ One user turn, step by step (see `handle_user_input`):
   2. snapshot state (personality preview, no writes)
   3. retrieve bounded context: approved memories + recent messages
   4. assemble request: trusted instructions + untrusted context
-  5. call the provider (it cannot touch state or storage)
-  6. validate the provider output; on failure return a safe fallback
-  7. persist messages + apply `conversation.completed` in ONE transaction
-  8. return a typed TurnResult with visual-state hints
+  5. budget gate: estimate cost, refuse or RESERVE it (committed before any call)
+  6. call the provider (it cannot touch state or storage)
+  7. validate the provider output; on failure return a safe fallback
+  8. persist messages + apply `conversation.completed` + settle usage in ONE transaction
+  9. return a typed TurnResult with visual-state hints
 
-There are no tools and no autonomous loop in M0: exactly one provider call per turn.
+Exactly one provider call per turn (no tool loop yet).
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ from __future__ import annotations
 import re
 import time
 from datetime import datetime
+from datetime import time as dtime
+from typing import Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -49,9 +52,25 @@ from fido.core.personality import (
     VisualState,
     derive_visual_state,
 )
-from fido.core.prompting import build_system_instructions
-from fido.memory.repository import EventRecord, MemoryRecord, SQLiteRepository, StorageError
+from fido.core.prompting import build_system_instructions, render_context
+from fido.memory.repository import (
+    EventRecord,
+    MemoryRecord,
+    SQLiteRepository,
+    StorageError,
+    UsageRecord,
+)
 from fido.observability import log_event
+from fido.policy.budget import (
+    BudgetLimits,
+    Decision,
+    PricingTable,
+    Spend,
+    decide,
+    estimate_input_tokens,
+    load_pricing,
+    usd_to_micro,
+)
 from fido.policy.rules import PolicyViolation, validate_memory, validate_user_input
 from fido.providers import build_provider
 from fido.providers.base import TextProvider
@@ -93,6 +112,14 @@ class InvalidProviderOutput(Exception):
     pass
 
 
+class UsageSummary(Frozen):
+    today_micro: int
+    month_micro: int
+    calls_today: int
+    limits: BudgetLimits
+    recent: tuple[UsageRecord, ...]
+
+
 class CoreSnapshot(Frozen):
     identity_name: str
     identity_version: str
@@ -126,6 +153,7 @@ class FidoCore:
         provider: TextProvider,
         clock: Clock,
         rules: PersonalityRules | None = None,
+        pricing: PricingTable | None = None,
     ) -> None:
         self.config = config
         self.identity = identity
@@ -133,6 +161,13 @@ class FidoCore:
         self.provider = provider
         self.clock = clock
         self.timezone = ZoneInfo(config.timezone)
+        self.pricing = pricing if pricing is not None else load_pricing(config.pricing_path)
+        self.limits = BudgetLimits(
+            per_request_micro=usd_to_micro(config.budget_per_request_usd),
+            daily_micro=usd_to_micro(config.budget_daily_usd),
+            monthly_micro=usd_to_micro(config.budget_monthly_usd),
+            max_calls_per_day=config.budget_max_calls_per_day,
+        )
         self.engine = PersonalityEngine(repository, clock, identity.baseline, rules)
         self.engine.ensure_initialized()
         self._system_instructions = build_system_instructions(identity)
@@ -210,12 +245,32 @@ class FidoCore:
             user_input=text,
             timeout_seconds=self.config.provider_timeout_seconds,
             max_output_chars=self.config.max_output_chars,
+            max_output_tokens=self.config.max_output_tokens,
         )
 
-        # 5-6. call provider and validate its output
+        # 5. budget gate: refuse, or reserve the worst-case cost BEFORE calling
+        try:
+            decision, usage_id = self._reserve_budget(request, now)
+        except StorageError as exc:
+            log_event("turn.failed", request_id=request_id, error="storage_error")
+            return self._failure(request_id, language, "storage_error", _storage_msg(exc))
+        if usage_id is None or decision.estimate is None:
+            code = decision.code or "budget_refused"
+            log_event("turn.refused", request_id=request_id, error=code)
+            message = (
+                f"[budget] I didn't call my brain: {decision.reason}. Nothing was spent "
+                "or saved. Check /usage."
+                if language == "en-US"
+                else f"[budget] Não chamei meu cérebro: {decision.reason}. Nada foi gasto "
+                "nem salvo. Veja /usage."
+            )
+            return self._failure(request_id, language, code, message)
+
+        # 6-7. call provider and validate its output
         try:
             response = self._validate_response(self.provider.generate(request), request)
         except Exception as exc:  # provider boundary: never let a provider crash FIDO
+            self._settle_failed_call(usage_id, decision)
             code = (
                 "invalid_provider_output"
                 if isinstance(exc, InvalidProviderOutput | ValidationError)
@@ -237,9 +292,19 @@ class FidoCore:
             )
             return self._failure(request_id, language, code, message)
 
-        # 7. persist atomically: both messages + the event, or nothing at all
+        # 8. persist atomically: messages + event + usage settlement, or nothing at all
+        cost, basis = self._actual_cost(response, decision)
         try:
             with self.repo.transaction():
+                self.repo.finalize_usage(
+                    usage_id,
+                    status="completed",
+                    input_tokens=response.usage.input_tokens if response.usage else None,
+                    output_tokens=response.usage.output_tokens if response.usage else None,
+                    cost_micro_usd=cost,
+                    cost_basis=basis,
+                    now=now,
+                )
                 self.repo.add_message(self.session_id, Role.USER, text, now, simulated=False)
                 self.repo.add_message(
                     self.session_id,
@@ -261,7 +326,7 @@ class FidoCore:
             log_event("turn.failed", request_id=request_id, error="storage_error")
             return self._failure(request_id, language, "storage_error", _storage_msg(exc))
 
-        # 8. typed result
+        # 9. typed result
         visual = derive_visual_state(outcome.state, self.engine.rules)
         log_event(
             "turn.completed",
@@ -271,6 +336,8 @@ class FidoCore:
             latency_ms=round((time.perf_counter() - started) * 1000),
             reply_chars=len(response.text),
             memories_in_context=len(memories),
+            cost_micro_usd=cost,
+            cost_basis=basis,
         )
         return TurnResult(
             request_id=request_id,
@@ -281,6 +348,107 @@ class FidoCore:
             expression=visual.expression,
             operational_state=visual.operational_state,
             simulated=response.simulated,
+        )
+
+    # ------------------------------------------------------------------ budget helpers
+
+    @property
+    def _provider_model(self) -> str:
+        return str(getattr(self.provider, "model", self.provider.name))
+
+    @property
+    def _provider_billable(self) -> bool:
+        # Undeclared means billable: forgetting the flag must not mean "free".
+        return bool(getattr(self.provider, "billable", True))
+
+    def _period_starts(self, now: datetime) -> tuple[datetime, datetime]:
+        """Start of the owner's local day and local month (budgets follow local time)."""
+        local = now.astimezone(self.timezone)
+        day = datetime.combine(local.date(), dtime.min, tzinfo=self.timezone)
+        return day, day.replace(day=1)
+
+    def current_spend(self, now: datetime | None = None) -> Spend:
+        day_start, month_start = self._period_starts(now or self.clock.now())
+        today, calls = self.repo.usage_totals(day_start)
+        month, _ = self.repo.usage_totals(month_start)
+        return Spend(today_micro=today, month_micro=month, calls_today=calls)
+
+    def _reserve_budget(
+        self, request: ProviderRequest, now: datetime
+    ) -> tuple[Decision, str | None]:
+        """Decide and, if allowed, durably reserve. Check and insert share one transaction."""
+        input_tokens = estimate_input_tokens(request, len(render_context(request.context)))
+        with self.repo.transaction():
+            decision = decide(
+                provider=self.provider.name,
+                model=self._provider_model,
+                billable=self._provider_billable,
+                input_tokens=input_tokens,
+                output_tokens=request.max_output_tokens,
+                pricing=self.pricing,
+                limits=self.limits,
+                spend=self.current_spend(now),
+            )
+            if not decision.allowed or decision.estimate is None:
+                return decision, None
+            usage_id = self.repo.reserve_usage(
+                request_id=request.request_id,
+                session_id=self.session_id,
+                provider=self.provider.name,
+                model=self._provider_model,
+                billable=self._provider_billable,
+                est_input_tokens=decision.estimate.input_tokens,
+                reserved_output_tokens=decision.estimate.output_tokens,
+                reserved_micro_usd=decision.estimate.cost_micro,
+                pricing_ref=decision.estimate.pricing_ref,
+                now=now,
+            )
+        return decision, usage_id
+
+    def _actual_cost(
+        self, response: ProviderResponse, decision: Decision
+    ) -> tuple[int, Literal["reported_usage", "reservation"]]:
+        """Cost from reported usage when complete; otherwise keep the full reservation."""
+        assert decision.estimate is not None
+        usage = response.usage
+        complete = (
+            usage is not None and usage.input_tokens is not None and usage.output_tokens is not None
+        )
+        if not self._provider_billable:
+            return 0, "reported_usage" if complete else "reservation"
+        entry = self.pricing.lookup(self.provider.name, self._provider_model)
+        if complete and entry is not None:
+            assert usage is not None and usage.input_tokens is not None
+            assert usage.output_tokens is not None
+            return entry.cost_micro(usage.input_tokens, usage.output_tokens), "reported_usage"
+        return decision.estimate.cost_micro, "reservation"
+
+    def _settle_failed_call(self, usage_id: str, decision: Decision) -> None:
+        """A failed call may still have been billed (e.g. a timeout after the request was
+        sent), so it keeps its full reservation. Errors here must not hide the original
+        provider failure; an unsettled row keeps counting as reserved anyway."""
+        assert decision.estimate is not None
+        try:
+            self.repo.finalize_usage(
+                usage_id,
+                status="failed",
+                input_tokens=None,
+                output_tokens=None,
+                cost_micro_usd=decision.estimate.cost_micro,
+                cost_basis="reservation",
+                now=self.clock.now(),
+            )
+        except StorageError:
+            log_event("usage.settle_failed", usage_id=usage_id)
+
+    def usage_summary(self, limit: int = 5) -> UsageSummary:
+        spend = self.current_spend()
+        return UsageSummary(
+            today_micro=spend.today_micro,
+            month_micro=spend.month_micro,
+            calls_today=spend.calls_today,
+            limits=self.limits,
+            recent=tuple(self.repo.recent_usage(limit)),
         )
 
     def _validate_response(self, response: object, request: ProviderRequest) -> ProviderResponse:

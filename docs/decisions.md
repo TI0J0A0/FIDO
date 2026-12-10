@@ -21,6 +21,11 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D15 | Provider exceptions of any type are caught at the boundary and turned into `[fallback]` | A provider bug must never crash FIDO or corrupt state | Adopted |
 | D16 | Context rendered as JSON inside `<fido_context untrusted="true">` with `<`/`>` escaped | Stored text cannot forge the closing delimiter | Adopted; prompt-injection defense is layered, not solved |
 | D17 | Device board: Waveshare ESP32-S3-Touch-AMOLED-2.16 (CO5300, ES8311/ES7210, AXP2101); firmware via ESP-IDF ≥5.5 + Espressif BSP | Real battery/charging telemetry via the PMU, dual mics, IMU, RTC; see [hardware.md](hardware.md) | Adopted 2026-12-08; Core stays hardware-independent |
+| D18 | Money stored as integer micro-USD; costs rounded **up** | Summing thousands of tiny float costs drifts; rounding up never under-counts | Adopted (M1) |
+| D19 | Reserve worst-case cost (pessimistic input estimate + full output cap) in a committed row **before** each call; settle after | A crash or timeout mid-call still counts; check and insert share one transaction | Adopted (M1) |
+| D20 | Fail closed: unknown price, undeclared `billable`, or any exceeded cap → no call | Spending blindly is worse than a refusal the owner can fix | Firm |
+| D21 | Failed billable calls keep their full reservation; a missing usage report keeps the reservation as cost | The vendor may bill a request we never got an answer for | Adopted; reconcile with invoices |
+| D22 | Budget day/month follow the owner's local timezone | "Today" should mean the owner's day, not UTC | Adopted |
 
 ## Open issues / unresolved
 

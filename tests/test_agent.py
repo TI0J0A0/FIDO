@@ -19,6 +19,8 @@ class RecordingProvider:
     """Test double that records requests and returns a fixed reply."""
 
     name = "recording"
+    model = "test-double"
+    billable = False
 
     def __init__(self) -> None:
         self.requests: list[ProviderRequest] = []
@@ -30,6 +32,8 @@ class RecordingProvider:
 
 class BrokenProvider:
     name = "broken"
+    model = "test-double"
+    billable = False
 
     def __init__(self, behavior: str) -> None:
         self.behavior = behavior
