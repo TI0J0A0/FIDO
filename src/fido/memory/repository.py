@@ -53,6 +53,18 @@ class EventRecord(Frozen):
     after: CoreState
 
 
+class MemoryRevision(Frozen):
+    id: int
+    memory_id: str
+    change: Literal["created", "edited", "imported"]
+    old_value: str | None
+    new_value: str
+    changed_at: datetime
+
+
+MAX_REVISIONS_PER_MEMORY = 20
+
+
 class UsageRecord(Frozen):
     id: str
     request_id: str
@@ -230,6 +242,23 @@ class SQLiteRepository:
             ).fetchall()
         return [ChatMessage(role=Role(r["role"]), content=r["content"]) for r in rows]
 
+    def all_messages(self) -> list[dict[str, object]]:
+        """Every stored message, oldest first (for full exports only)."""
+        with self.transaction():
+            rows = self._conn.execute(
+                "SELECT session_id, role, content, simulated, created_at FROM messages ORDER BY seq"
+            ).fetchall()
+        return [
+            {
+                "session_id": r["session_id"],
+                "role": r["role"],
+                "content": r["content"],
+                "simulated": bool(r["simulated"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
     def count_messages(self) -> int:
         with self.transaction():
             return self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
@@ -264,12 +293,14 @@ class SQLiteRepository:
             ).fetchone()
             if row:
                 previous = row["value"]
+                memory_id = row["id"]
                 self._conn.execute(
                     "UPDATE memories SET value = ?, source = 'owner_explicit', updated_at = ? "
                     "WHERE id = ?",
-                    (value, _iso(now), row["id"]),
+                    (value, _iso(now), memory_id),
                 )
-                memory_id = row["id"]
+                if previous != value:
+                    self._add_revision(memory_id, "edited", previous, value, now)
             else:
                 previous = None
                 memory_id = "m-" + uuid4().hex[:8]
@@ -278,6 +309,7 @@ class SQLiteRepository:
                     "VALUES (?, ?, ?, 'owner_explicit', ?, ?)",
                     (memory_id, key, value, _iso(now), _iso(now)),
                 )
+                self._add_revision(memory_id, "created", None, value, now)
             record = self._conn.execute(
                 "SELECT * FROM memories WHERE id = ?", (memory_id,)
             ).fetchone()
@@ -298,8 +330,43 @@ class SQLiteRepository:
             row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
         return self._memory(row) if row else None
 
+    def _add_revision(
+        self, memory_id: str, change: str, old: str | None, new: str, now: datetime
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO memory_revisions (memory_id, change, old_value, new_value, changed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (memory_id, change, old, new, _iso(now)),
+        )
+        # Bounded history: keep only the newest revisions per memory.
+        self._conn.execute(
+            "DELETE FROM memory_revisions WHERE memory_id = ? AND id NOT IN ("
+            "SELECT id FROM memory_revisions WHERE memory_id = ? ORDER BY id DESC LIMIT ?)",
+            (memory_id, memory_id, MAX_REVISIONS_PER_MEMORY),
+        )
+
+    def memory_history(self, memory_id: str) -> list[MemoryRevision]:
+        """Revisions of one memory, oldest first. Empty if the memory doesn't exist."""
+        with self.transaction():
+            rows = self._conn.execute(
+                "SELECT * FROM memory_revisions WHERE memory_id = ? ORDER BY id",
+                (memory_id,),
+            ).fetchall()
+        return [
+            MemoryRevision(
+                id=r["id"],
+                memory_id=r["memory_id"],
+                change=r["change"],
+                old_value=r["old_value"],
+                new_value=r["new_value"],
+                changed_at=datetime.fromisoformat(r["changed_at"]),
+            )
+            for r in rows
+        ]
+
     def forget(self, memory_id: str) -> MemoryRecord | None:
-        """Hard-delete a memory row. Returns the deleted record, or None if absent."""
+        """Hard-delete a memory and (via ON DELETE CASCADE) its whole edit history.
+        Returns the deleted record, or None if absent."""
         with self.transaction():
             row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (memory_id,)).fetchone()
             if row is None:

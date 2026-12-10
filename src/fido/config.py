@@ -57,6 +57,7 @@ class FidoConfig(BaseModel):
     max_output_tokens: int = Field(default=1024, gt=0, le=32_000)
     # Budget (application-side guard; also set limits in the provider console).
     pricing_path: Path = Field(default_factory=default_pricing_path)
+    export_dir: Path = Path("exports")
     budget_monthly_usd: float = Field(default=10.0, ge=0, le=1000)
     budget_daily_usd: float = Field(default=0.50, ge=0, le=1000)
     budget_per_request_usd: float = Field(default=0.05, ge=0, le=100)
@@ -96,6 +97,7 @@ _ENV_MAP = {
     "FIDO_GEMINI_TIER": "gemini_tier",
     "FIDO_MAX_OUTPUT_TOKENS": "max_output_tokens",
     "FIDO_PRICING_PATH": "pricing_path",
+    "FIDO_EXPORT_DIR": "export_dir",
     "FIDO_BUDGET_MONTHLY_USD": "budget_monthly_usd",
     "FIDO_BUDGET_DAILY_USD": "budget_daily_usd",
     "FIDO_BUDGET_PER_REQUEST_USD": "budget_per_request_usd",

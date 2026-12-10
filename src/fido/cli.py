@@ -29,7 +29,9 @@ Commands (owner actions, never sent to the model):
   /state                        identity, simulated personality, telemetry, visual state
   /remember <key> = <value>     save or edit a long-term memory (explicit only)
   /memories                     list saved memories
-  /forget <memory_id>           delete a memory
+  /forget <memory_id>           delete a memory and its edit history
+  /history <memory_id>          edit history of a memory
+  /export [full]                owner-only JSON export (full = + messages and events)
   /events [n]                   recent events with reasons and value changes (default 10)
   /usage                        provider spend vs. budget caps, and recent calls
   /context <message>            which memories that message would send to the model, and why
@@ -108,6 +110,10 @@ class CommandLoop:
                     self._memories()
                 case "forget":
                     self._forget(arg)
+                case "history":
+                    self._history(arg)
+                case "export":
+                    self._export(arg)
                 case "events":
                     self._events(arg)
                 case "usage":
@@ -120,7 +126,7 @@ class CommandLoop:
                     self.out(f"Unknown command /{command}. Type /help.")
         except PolicyViolation as exc:
             self.out(f"Refused: {exc.message}")
-        except (StorageError, InvalidEventError) as exc:
+        except (StorageError, InvalidEventError, OSError) as exc:
             self.out(f"Error: {exc}. Nothing was changed.")
         return True
 
@@ -186,9 +192,38 @@ class CommandLoop:
             self.out(f"No memory with id {arg!r}. Nothing was deleted.")
             return
         self.out(
-            f"Forgot {record.id} ({record.key}). It is removed from the database and from future "
-            "context. Note: past conversation messages you typed, OS backups (e.g. Time Machine) "
-            "and copies of the file are not touched."
+            f"Forgot {record.id} ({record.key}) and its edit history. It is removed from the "
+            "database and from future context. Not touched: past conversation messages you typed, "
+            "exports you made, OS backups (e.g. Time Machine), copies of the file, and anything "
+            "already sent to an online provider."
+        )
+
+    def _history(self, arg: str) -> None:
+        if not arg:
+            self.out("Usage: /history <memory_id>   (see /memories for IDs)")
+            return
+        record, revisions = self.core.memory_history(arg)
+        if record is None:
+            self.out(f"No memory with id {arg!r}.")
+            return
+        self.out(f"History of {record.id} ({record.key}), oldest first:")
+        for r in revisions:
+            when = self.core.local_time(r.changed_at)
+            if r.change == "edited":
+                self.out(f"  {when}  edited   {r.old_value!r} -> {r.new_value!r}")
+            else:
+                self.out(f"  {when}  {r.change:<8} {r.new_value!r}")
+
+    def _export(self, arg: str) -> None:
+        scope = arg.lower() or "basic"
+        if scope not in {"basic", "full"}:
+            self.out("Usage: /export [full]")
+            return
+        path, counts = self.core.export(scope)  # type: ignore[arg-type]
+        summary = ", ".join(f"{v} {k}" for k, v in counts.items())
+        self.out(
+            f"Exported {summary} to {path} (owner-only, plaintext). Keep it private: "
+            "/forget does not change exports."
         )
 
     def _events(self, arg: str) -> None:

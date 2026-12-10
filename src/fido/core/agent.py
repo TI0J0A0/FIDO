@@ -21,7 +21,8 @@ import re
 import time
 from datetime import datetime
 from datetime import time as dtime
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -55,9 +56,11 @@ from fido.core.personality import (
     derive_visual_state,
 )
 from fido.core.prompting import build_system_instructions, render_context
+from fido.memory.export import ExportScope, export_header, write_export
 from fido.memory.repository import (
     EventRecord,
     MemoryRecord,
+    MemoryRevision,
     SQLiteRepository,
     StorageError,
     UsageRecord,
@@ -564,6 +567,54 @@ class FidoCore:
         )
 
     # ------------------------------------------------------------------ inspection
+
+    def memory_history(self, memory_id: str) -> tuple[MemoryRecord | None, list[MemoryRevision]]:
+        memory_id = memory_id.strip()
+        return self.repo.get_memory(memory_id), self.repo.memory_history(memory_id)
+
+    def export(self, scope: ExportScope = "basic") -> tuple[Path, dict[str, int]]:
+        """Write an owner-only JSON export. Returns (path, counts of what it contains)."""
+        now = self.clock.now()
+        memories = self.repo.list_memories()
+        spend = self.current_spend(now)
+        data: dict[str, Any] = export_header(scope, now)
+        data["identity"] = {
+            "name": self.identity.name,
+            "identity_version": self.identity.identity_version,
+        }
+        data["memories"] = [
+            {
+                **m.model_dump(mode="json"),
+                "history": [
+                    r.model_dump(mode="json", exclude={"id", "memory_id"})
+                    for r in self.repo.memory_history(m.id)
+                ],
+            }
+            for m in memories
+        ]
+        data["state"] = self.engine.preview().model_dump(mode="json")
+        data["usage"] = {
+            "today_micro_usd": spend.today_micro,
+            "month_micro_usd": spend.month_micro,
+            "calls_today": spend.calls_today,
+        }
+        counts = {"memories": len(memories)}
+        if scope == "full":
+            data["messages"] = self.repo.all_messages()
+            events = self.repo.recent_events(max(1, self.repo.count_events()))
+            data["events"] = [
+                {
+                    **e.event.model_dump(mode="json"),
+                    "processed_at": e.processed_at.isoformat(),
+                    "reason": e.reason,
+                    "rule_version": e.rule_version,
+                }
+                for e in reversed(events)
+            ]
+            counts |= {"messages": len(data["messages"]), "events": len(data["events"])}
+        path = write_export(data, self.config.export_dir, now)
+        log_event("data.exported", scope=scope, **counts)
+        return path, counts
 
     def snapshot(self) -> CoreSnapshot:
         state = self.engine.preview()

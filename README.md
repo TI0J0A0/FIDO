@@ -53,7 +53,9 @@ you> /events 5
 | `/state` | Identity, simulated values, telemetry, visual state |
 | `/remember key = value` | Save **or edit** a memory (the only way memories are created) |
 | `/memories` | List memories with IDs |
-| `/forget <id>` | Delete a memory |
+| `/forget <id>` | Delete a memory and its edit history |
+| `/history <id>` | Edit history of a memory (last 20 changes) |
+| `/export [full]` | Owner-only JSON export to `exports/` (`full` adds messages and events) |
 | `/events [n]` | Event log: what happened, why, and which values changed |
 | `/usage` | Provider spend today/this month vs. budget caps, plus recent calls |
 | `/context <message>` | Which memories that message would send to the model, and why |
@@ -101,10 +103,14 @@ decisions: [docs/decisions.md](docs/decisions.md) · next steps: [docs/roadmap.m
 - Memories are stored **only** via `/remember`. Ordinary conversation is never promoted to memory.
 - Obvious secrets (passwords, API keys, card numbers) are refused as memories. This
   is a best-effort heuristic, not a guarantee.
-- `/forget` hard-deletes the row (`PRAGMA secure_delete` overwrites the freed page).
-  It does **not** touch: conversation messages where you typed the same text, Time
-  Machine or other backups, or copies of the database file. Nothing is sent to any
-  third party in M0.
+- Each memory keeps its last 20 edits (`/history <id>`).
+- `/forget` hard-deletes the memory **and its edit history** (`PRAGMA secure_delete`
+  overwrites the freed pages). It does **not** touch: conversation messages where you
+  typed the same text, exports, Time Machine or other backups, copies of the database
+  file, or anything already sent to an online provider (with `FIDO_PROVIDER=gemini`,
+  memories in context are sent to Google).
+- `/export` writes a plaintext JSON snapshot to `exports/` (git-ignored, created owner-only,
+  never overwrites). `/export full` adds conversation messages and the event log.
 - Up to 2000 conversation messages are kept (oldest pruned first); configurable.
 - Recommendation: keep FileVault (full-disk encryption) on.
 

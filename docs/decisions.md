@@ -12,7 +12,7 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D6 | Exponential decay toward baseline (half-life 3h) | Composable (restart-safe), never overshoots | Adopted; tune later |
 | D7 | Mood and familiarity bumps share a 10-min cooldown; energy −1 per turn | Rapid messages cannot cause dramatic mood swings | Adopted; tune in M7 |
 | D8 | Familiarity never decays | Spec: never punish absence | Firm |
-| D9 | `/remember` on an existing key **edits** it in place (shows the old value) | Simple edit semantics; history of edits deferred | Revisit in M2 (conflict review) |
+| D9 | `/remember` on an existing key **edits** it in place (shows the old value) | Simple edit semantics; history of edits deferred | Edit history added in M2 (D26) |
 | D10 | `/forget` hard-deletes and uses `PRAGMA secure_delete=ON` | Honest deletion within our control; limits are documented | Adopted |
 | D11 | Language: explicit `preferred_language` memory wins, then a keyword heuristic, then the identity default | Deterministic and testable | Replace the heuristic in M1 |
 | D12 | Working context = current session only | Cross-session continuity should come from approved memories, not raw transcripts | Revisit in M2 |
@@ -29,6 +29,8 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D23 | Start Gemini on the **free tier**, switch to paid near the end of the project | Owner's choice (2026-12-09). Trade-off: free-tier content may be used by Google to improve its products, so the startup banner warns, and the owner should avoid sensitive memories meanwhile. The budget still computes a *shadow cost* at paid rates, so caps and /usage stay meaningful and the switch changes nothing in code | Adopted; revisit before going paid |
 | D24 | Memory retrieval = keyword overlap weighted by IDF (accent/plural folding, pt+en stopwords); history at half weight; pinned keys always in; recency fills free slots | Explainable (`/context` shows why), stdlib-only, restart-proof (stateless over SQLite); fixes silent loss of old memories beyond 20 | Adopted (M2) |
 | D25 | Avatar v1: original cream robot-dog, one-eye visor, emotions via eye shape + posture; prototyped as dependency-free HTML/SVG driven by a numeric pose table | Readable at 480x480, cheap on AMOLED (black background), and the pose table ports to LVGL; see [avatar/README.md](../avatar/README.md) | Adopted 2026-12-09; tune on the real screen in M6 |
+| D26 | Memory edits keep a bounded history (20 revisions) that `/forget` deletes via `ON DELETE CASCADE`; no tombstone is kept | "Forget" must mean forget: a history that outlived deletion would keep the value (and even the key can be sensitive) | Adopted (M2) |
+| D27 | `/export` writes plaintext JSON with `O_CREAT\|O_EXCL` + mode 0600; `basic` vs `full` scope | Owner-only from the first byte, never overwrites; transcripts are opt-in because they are the most sensitive part | Adopted (M2); encryption deliberately not invented |
 
 ## Open issues / unresolved
 
