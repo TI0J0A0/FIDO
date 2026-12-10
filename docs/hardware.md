@@ -143,10 +143,16 @@ With the board connected: `idf.py -p /dev/cu.usbmodemXXXX flash monitor` (exit m
   - Note for M3: at the default 24 dB gain, loud sound only reaches ~4% of full scale, so speech is fairly
     quiet. Test a higher ES7210 input gain and/or software AGC before push-to-talk capture to the STT provider.
   - The temporary log patch was reverted in the clone afterwards. The board still runs the patched build until reflashed.
+- **Speaker: included in the box** (per owner). Speaker test at `~/esp/fido-audio-test` (outside this repo),
+  built from the Spec_Analyzer project and its `bsp_extra` codec helper. It plays a C5-E5-G5 chime
+  (250 ms notes, 10 ms fades, 35% amplitude) at codec volume 50 every 3 s.
+  - ES8311 opened in slave mode; I2S writes complete at real-time pace; no errors.
+  - Owner **heard the chime**, so the whole playback path works: I2S → ES8311 DAC → amp (PA_CTRL GPIO46) → speaker.
+  - Quirk: `bsp_extra_codec_volume_set()` never fills `*volume_set`. Use `bsp_extra_codec_volume_get()` instead.
 
 ## Open questions to verify on the real board
 
-- Speaker connector type and amplifier power; is a speaker included?
+- Speaker connector type and amplifier power (a speaker is included and works).
 - Is a battery included with SKU 33969 vs 33970 ("-EN")?
 - Actual battery percentage accuracy from the AXP2101 (it needs calibration/learning).
 - Microphone placement and quality at 1 m (for M3/M6).
