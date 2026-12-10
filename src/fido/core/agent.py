@@ -44,6 +44,7 @@ from fido.core.contracts import (
     ProviderResponse,
     Role,
     StateSummary,
+    ToolRound,
     TurnResult,
 )
 from fido.core.events import Event, EventSource, EventType, InterestPayload, new_event
@@ -63,6 +64,7 @@ from fido.core.personality import (
     derive_visual_state,
 )
 from fido.core.prompting import build_system_instructions, render_context
+from fido.core.tools import ToolContext, ToolRegistry, default_registry
 from fido.memory.export import ExportScope, export_header, write_export
 from fido.memory.repository import (
     EventRecord,
@@ -89,6 +91,7 @@ from fido.providers import build_provider
 from fido.providers.base import TextProvider
 
 LANGUAGE_MEMORY_KEYS = ("preferred_language", "language")
+MAX_TOOL_CALLS_PER_ROUND = 4
 _PT_MARKERS = {
     "oi",
     "olá",
@@ -167,6 +170,7 @@ class FidoCore:
         clock: Clock,
         rules: PersonalityRules | None = None,
         pricing: PricingTable | None = None,
+        tools: ToolRegistry | None = None,
     ) -> None:
         self.config = config
         self.identity = identity
@@ -183,6 +187,7 @@ class FidoCore:
         )
         self.engine = PersonalityEngine(repository, clock, identity.baseline, rules)
         self.interest_rules = InterestRules()
+        self.tools = tools if tools is not None else default_registry()
         self.engine.ensure_initialized()
         self._system_instructions = build_system_instructions(identity)
         self.session_id = repository.start_session(provider.name, clock.now())
@@ -216,6 +221,7 @@ class FidoCore:
             self.repo.end_session(self.session_id, self.clock.now())
             log_event("session.ended", session_id=self.session_id)
         finally:
+            self.tools.close()
             self.repo.close()
 
     # ------------------------------------------------------------------ the agent loop
@@ -267,66 +273,47 @@ class FidoCore:
             max_output_tokens=self.config.max_output_tokens,
         )
 
-        # 5. budget gate: refuse, or reserve the worst-case cost BEFORE calling
-        try:
-            decision, usage_id = self._reserve_budget(request, now)
-        except StorageError as exc:
-            log_event("turn.failed", request_id=request_id, error="storage_error")
-            return self._failure(request_id, language, "storage_error", _storage_msg(exc))
-        if usage_id is None or decision.estimate is None:
-            code = decision.code or "budget_refused"
-            log_event("turn.refused", request_id=request_id, error=code)
-            message = (
-                f"[budget] I didn't call my brain: {decision.reason}. Nothing was spent "
-                "or saved. Check /usage."
-                if language == "en-US"
-                else f"[budget] Não chamei meu cérebro: {decision.reason}. Nada foi gasto "
-                "nem salvo. Veja /usage."
+        # 5-7. bounded tool loop. Every round is one provider call that passes the
+        # budget gate on its own. The last round offers no tools, forcing a text answer.
+        rounds: list[ToolRound] = []
+        tools_used: list[str] = []
+        max_rounds = self.config.max_tool_rounds
+        declarations = self.tools.declarations()
+        for round_no in range(max_rounds + 1):
+            offer_tools = round_no < max_rounds
+            attempt = request.model_copy(
+                update={
+                    "tools": declarations if offer_tools else (),
+                    "tool_rounds": tuple(rounds),
+                }
             )
-            return self._failure(request_id, language, code, message)
-
-        # 6-7. call provider and validate its output
-        try:
-            response = self._validate_response(self.provider.generate(request), request)
-        except Exception as exc:  # provider boundary: never let a provider crash FIDO
-            self._settle_failed_call(usage_id, decision)
-            detail = ""
-            if isinstance(exc, InvalidProviderOutput | ValidationError):
-                code = "invalid_provider_output"
-            elif isinstance(exc, ProviderError):
-                code = "provider_error" if exc.code == "provider_error" else f"provider_{exc.code}"
-                detail = f" ({exc.code}: {str(exc)[:200]})"
-            else:
-                code = "provider_error"
+            outcome_or_failure = self._call_provider(attempt, now, language)
+            if isinstance(outcome_or_failure, TurnResult):
+                return outcome_or_failure
+            response = outcome_or_failure
+            if not (response.tool_calls and offer_tools):
+                break
+            calls = response.tool_calls[:MAX_TOOL_CALLS_PER_ROUND]
+            ctx = self._tool_context(now)
+            results = tuple(self.tools.execute(call, ctx) for call in calls)
+            rounds.append(ToolRound(calls=calls, results=results, model_parts=response.model_parts))
+            tools_used.extend(c.name for c in calls)
             log_event(
-                "turn.failed",
+                "tools.round",
                 request_id=request_id,
-                error=code,
-                error_type=type(exc).__name__,
-                provider=self.provider.name,
+                round=round_no + 1,
+                tools=[c.name for c in calls],
+                ok=[r.ok for r in results],
             )
-            message = (
-                f"[fallback] My brain (provider '{self.provider.name}') did not produce a valid "
-                f"answer{detail}, so I won't guess. Nothing from this turn was saved."
-                if language == "en-US"
-                else f"[fallback] Meu cérebro (provedor '{self.provider.name}') não produziu uma "
-                f"resposta válida{detail}, então não vou chutar. Nada deste turno foi salvo."
+        if not response.text.strip():
+            return self._provider_failure(
+                request_id, language, InvalidProviderOutput("no text after tool rounds")
             )
-            return self._failure(request_id, language, code, message)
 
-        # 8. persist atomically: messages + event + usage settlement, or nothing at all
-        cost, basis = self._actual_cost(response, decision)
+        # 8. persist atomically: messages + event + learning, or nothing at all
+        # (usage was settled per round: money spent stays spent even if this fails)
         try:
             with self.repo.transaction():
-                self.repo.finalize_usage(
-                    usage_id,
-                    status="completed",
-                    input_tokens=response.usage.input_tokens if response.usage else None,
-                    output_tokens=response.usage.output_tokens if response.usage else None,
-                    cost_micro_usd=cost,
-                    cost_basis=basis,
-                    now=now,
-                )
                 self.repo.add_message(self.session_id, Role.USER, text, now, simulated=False)
                 self.repo.add_message(
                     self.session_id,
@@ -361,8 +348,7 @@ class FidoCore:
             reply_chars=len(response.text),
             memories_in_context=len(memories),
             memories_total=len(all_memories),
-            cost_micro_usd=cost,
-            cost_basis=basis,
+            tool_rounds=len(rounds),
             finish_reason=response.finish_reason,
         )
         return TurnResult(
@@ -374,7 +360,118 @@ class FidoCore:
             expression=visual.expression,
             operational_state=visual.operational_state,
             simulated=response.simulated,
+            source_refs=tuple(dict.fromkeys(f"tool:{name}" for name in tools_used)),
         )
+
+    # ------------------------------------------------------------------ provider calls
+
+    def _call_provider(
+        self, request: ProviderRequest, now: datetime, language: Language
+    ) -> ProviderResponse | TurnResult:
+        """One budgeted provider call: reserve, call, validate, settle.
+
+        Returns the response, or a failed TurnResult (budget refusal or fallback).
+        """
+        try:
+            decision, usage_id = self._reserve_budget(request, now)
+        except StorageError as exc:
+            log_event("turn.failed", request_id=request.request_id, error="storage_error")
+            return self._failure(request.request_id, language, "storage_error", _storage_msg(exc))
+        if usage_id is None or decision.estimate is None:
+            code = decision.code or "budget_refused"
+            log_event("turn.refused", request_id=request.request_id, error=code)
+            message = (
+                f"[budget] I didn't call my brain: {decision.reason}. Nothing was spent "
+                "or saved. Check /usage."
+                if language == "en-US"
+                else f"[budget] Não chamei meu cérebro: {decision.reason}. Nada foi gasto "
+                "nem salvo. Veja /usage."
+            )
+            return self._failure(request.request_id, language, code, message)
+
+        try:
+            response = self._validate_response(self.provider.generate(request), request)
+        except Exception as exc:  # provider boundary: never let a provider crash FIDO
+            self._settle_failed_call(usage_id, decision)
+            return self._provider_failure(request.request_id, language, exc)
+
+        cost, basis = self._actual_cost(response, decision)
+        try:
+            self.repo.finalize_usage(
+                usage_id,
+                status="completed",
+                input_tokens=response.usage.input_tokens if response.usage else None,
+                output_tokens=response.usage.output_tokens if response.usage else None,
+                cost_micro_usd=cost,
+                cost_basis=basis,
+                now=now,
+            )
+        except StorageError:
+            log_event("usage.settle_failed", usage_id=usage_id)  # stays reserved: still counted
+        log_event(
+            "provider.called",
+            request_id=request.request_id,
+            provider=response.provider_name,
+            cost_micro_usd=cost,
+            cost_basis=basis,
+            tool_calls=len(response.tool_calls),
+        )
+        return response
+
+    def _provider_failure(self, request_id: str, language: Language, exc: Exception) -> TurnResult:
+        detail = ""
+        if isinstance(exc, InvalidProviderOutput | ValidationError):
+            code = "invalid_provider_output"
+        elif isinstance(exc, ProviderError):
+            code = "provider_error" if exc.code == "provider_error" else f"provider_{exc.code}"
+            detail = f" ({exc.code}: {str(exc)[:200]})"
+        else:
+            code = "provider_error"
+        log_event(
+            "turn.failed",
+            request_id=request_id,
+            error=code,
+            error_type=type(exc).__name__,
+            provider=self.provider.name,
+        )
+        message = (
+            f"[fallback] My brain (provider '{self.provider.name}') did not produce a valid "
+            f"answer{detail}, so I won't guess. Nothing from this turn was saved."
+            if language == "en-US"
+            else f"[fallback] Meu cérebro (provedor '{self.provider.name}') não produziu uma "
+            f"resposta válida{detail}, então não vou chutar. Nada deste turno foi salvo."
+        )
+        return self._failure(request_id, language, code, message)
+
+    def _tool_context(self, now: datetime) -> ToolContext:
+        def local_time() -> dict[str, Any]:
+            local = now.astimezone(self.timezone)
+            return {
+                "local_time": local.isoformat(timespec="minutes"),
+                "weekday": local.strftime("%A"),
+                "timezone": self.config.timezone,
+            }
+
+        def fido_state() -> dict[str, Any]:
+            snap = self.snapshot()
+            v, t = snap.state.values, snap.state.telemetry
+            return {
+                "simulated_values": {
+                    "mood": round(v.mood, 1),
+                    "energy": round(v.energy, 1),
+                    "curiosity": round(v.curiosity, 1),
+                    "familiarity": round(v.familiarity, 1),
+                },
+                "operational_state": snap.visual.operational_state.value,
+                "expression": snap.visual.expression.value,
+                "battery_percent": t.battery_percent,
+                "battery_simulated": t.simulated,
+                "charging": t.charging,
+                "top_interests": [i.topic for i in self.active_interests(now)],
+                "note": "simulated values are rule-driven numbers, not feelings",
+            }
+
+        return ToolContext(local_time=local_time, fido_state=fido_state)
 
     # ------------------------------------------------------------------ budget helpers
 
@@ -480,7 +577,7 @@ class FidoCore:
     def _validate_response(self, response: object, request: ProviderRequest) -> ProviderResponse:
         if not isinstance(response, ProviderResponse):
             raise InvalidProviderOutput(f"expected ProviderResponse, got {type(response).__name__}")
-        if not response.text.strip():
+        if not response.text.strip() and not response.tool_calls:
             raise InvalidProviderOutput("empty reply")
         if len(response.text) > request.max_output_chars:
             raise InvalidProviderOutput("reply exceeds max_output_chars")

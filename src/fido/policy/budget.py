@@ -138,8 +138,10 @@ def estimate_input_tokens(request: ProviderRequest, rendered_context_chars: int)
         + rendered_context_chars
         + sum(len(m.content) for m in request.history)
         + len(request.user_input)
+        + sum(len(json.dumps(t.model_dump(), ensure_ascii=False)) for t in request.tools)
+        + sum(len(json.dumps(r.model_dump(), ensure_ascii=False)) for r in request.tool_rounds)
     )
-    messages = len(request.history) + 3  # system + context + user
+    messages = len(request.history) + 3 + 2 * len(request.tool_rounds)  # system+context+user
     return math.ceil(chars / CHARS_PER_TOKEN_ESTIMATE) + messages * PER_MESSAGE_OVERHEAD_TOKENS
 
 

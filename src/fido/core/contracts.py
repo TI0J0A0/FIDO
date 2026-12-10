@@ -7,9 +7,9 @@ frozen (immutable) so a value cannot be changed behind your back after validatio
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SCHEMA_VERSION = 1
 
@@ -93,6 +93,39 @@ class ContextBundle(Frozen):
     interests: tuple[InterestItem, ...] = ()
 
 
+class ToolDeclaration(Frozen):
+    """What the model is told about a tool. `parameters` is a minimal JSON schema."""
+
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    description: str = Field(min_length=1, max_length=1000)
+    parameters: dict[str, Any]
+
+
+class ToolCall(Frozen):
+    """A tool the model asked FIDO Core to run. The Core decides whether it runs."""
+
+    name: str = Field(min_length=1, max_length=128)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    call_id: str | None = None
+    # Vendor data that must be echoed back verbatim (e.g. Gemini thought signatures).
+    raw: dict[str, Any] | None = None
+
+
+class ToolResult(Frozen):
+    name: str
+    call_id: str | None = None
+    ok: bool
+    output: dict[str, Any]
+
+
+class ToolRound(Frozen):
+    """One model turn that asked for tools, plus what the Core answered."""
+
+    calls: tuple[ToolCall, ...]
+    results: tuple[ToolResult, ...]
+    model_parts: tuple[dict[str, Any], ...] = ()  # vendor's raw model turn, echoed back
+
+
 class ProviderRequest(Frozen):
     request_id: str
     system_instructions: str
@@ -104,6 +137,8 @@ class ProviderRequest(Frozen):
     # Hard cap the adapter must pass to the vendor API. The budget reserves cost for
     # all of it, so it must also cover any hidden "thinking" tokens the vendor bills.
     max_output_tokens: int = Field(default=1024, gt=0, le=32_000)
+    tools: tuple[ToolDeclaration, ...] = ()
+    tool_rounds: tuple[ToolRound, ...] = ()  # earlier rounds of THIS turn
 
 
 class Usage(Frozen):
@@ -112,11 +147,19 @@ class Usage(Frozen):
 
 
 class ProviderResponse(Frozen):
-    text: str = Field(min_length=1, max_length=20_000)
+    text: str = Field(default="", max_length=20_000)
     provider_name: str = Field(min_length=1)
     simulated: bool
     usage: Usage | None = None
     finish_reason: str | None = None  # vendor's reason, e.g. "STOP" or "MAX_TOKENS"
+    tool_calls: tuple[ToolCall, ...] = ()
+    model_parts: tuple[dict[str, Any], ...] = ()  # raw model turn to echo with tool results
+
+    @model_validator(mode="after")
+    def _text_or_tools(self) -> ProviderResponse:
+        if not self.text.strip() and not self.tool_calls:
+            raise ValueError("a response needs text or tool calls")
+        return self
 
 
 class ProviderError(Exception):

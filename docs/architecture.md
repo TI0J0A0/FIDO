@@ -34,16 +34,23 @@ audio libraries (M3) will also live at the edges.
    such as `preferred_language` always included, recency filling free slots). `/context <msg>` shows the picks and why.
 4. **Assemble** a `ProviderRequest`. Trusted `system_instructions` are built from
    `identity.json`. An untrusted `ContextBundle` carries memories, state, and time.
-5. **Budget gate** (`policy/budget.py`): estimate input tokens (2 chars/token, pessimistic) plus the
-   full `max_output_tokens` cap. Refuse if the price is unknown or any cap would be exceeded;
-   otherwise insert a `reserved` usage row and **commit it before the call**.
-6. **Call** the provider. It cannot write to storage or change state. On any failure the usage
-   row is settled as `failed` and keeps its full reservation (the call may still be billed).
-7. **Validate** the output. Wrong type, blank, oversized, or exceptions produce a `[fallback]` result, and nothing is saved.
+5-7. **Bounded tool loop** (`core/tools.py`, D30). Each round is one provider call:
+   - **Budget gate** (`policy/budget.py`): estimate input tokens (2 chars/token, pessimistic; tool
+     declarations and earlier rounds included) plus the full `max_output_tokens` cap. Refuse if the
+     price is unknown or any cap would be exceeded; otherwise insert a `reserved` usage row and
+     **commit it before the call**.
+   - **Call** the provider. It cannot write to storage or change state. On failure the usage row is
+     settled as `failed` and keeps its full reservation (the call may still be billed).
+   - **Validate** the output (wrong type, blank, oversized, exceptions → `[fallback]`), then settle
+     usage from the reported tokens. Money spent stays recorded even if the turn later fails.
+   - If the reply asks for tools (max 4 per round), the **registry** validates arguments, runs
+     read-only handlers with a timeout, and the results go back in the next round. After
+     `FIDO_MAX_TOOL_ROUNDS` (default 3) the last call offers no tools, forcing a text answer.
 8. **Persist atomically**: user message + assistant message + `conversation.completed`
-   event + new state + pruning + usage settlement (cost from reported tokens, or the
-   reservation when usage is missing) all happen in **one SQLite transaction**. Any storage error rolls back all of it.
-9. **Return** a `TurnResult`: reply, language, expression, operational state, and a `simulated` flag.
+   event + new state + pruning + interest learning all happen in **one SQLite transaction**.
+   Tool rounds are not stored as messages. Any storage error rolls back all of it.
+9. **Return** a `TurnResult`: reply, language, expression, operational state, a `simulated` flag,
+   and `source_refs` such as `tool:local_time`.
 
 ## Event-driven personality
 

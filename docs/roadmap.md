@@ -3,7 +3,7 @@
 | Milestone | Goal | Status |
 |---|---|---|
 | **M0: Birth** | Offline CLI, identity, mock model, SQLite, event-driven personality | **Done (v0.0.1)** |
-| M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | **In progress** (budget + Gemini adapter done) |
+| M1: Reasoning | One real text provider, bounded tool loop, usage and budget policy | **Done** (budget, Gemini adapter, tool loop) |
 | M2: Memory evolution | Relevance retrieval, review/edit/export, interests, suggestions | **In progress** (retrieval, history, export, interests done) |
 | M3: Digital voice | Mic/speaker on the Mac, cancellation, session limits | Planned |
 | M4: Autonomy | Opt-in scheduler, quiet hours, rate limits | Planned |
@@ -20,8 +20,8 @@
    Pending: confirm thinking/error details with the first live call. Original plan: pick **one** text provider after checking current official docs for model IDs,
    pricing, and SDKs. Put it behind `TextProvider` in `providers/<vendor>.py`. The opt-in
    is `FIDO_PROVIDER=<vendor>` plus an API key in the environment. It is never the default.
-3. A tool registry with typed input/output, permission category, and timeout. First tools:
-   `local_time`, `read_fido_state`. Cap tool rounds per turn.
+3. **Done (2026-12-09): tool registry** with typed input, permission category, and timeout. First tools:
+   `local_time`, `read_fido_state`; at most 3 rounds per turn, each budgeted (D30). Verified live on Gemini.
 4. Keep every existing mock test passing. Real-provider tests are opt-in and marked, and never run in CI by default.
 
 ## M2 plan

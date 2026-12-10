@@ -60,3 +60,18 @@ entry in `config/pricing.json`, otherwise calls are refused), `FIDO_GEMINI_THINK
 - Response includes `modelVersion` and `usageMetadata.serviceTier` (`"standard"`).
 - Errors are `{"error": {"code", "message", "status", "details"}}`. An unknown model returns HTTP 404
   `NOT_FOUND`. Still unobserved: invalid key and 429 rate limit (the adapter maps them to `auth` and `rate_limited`).
+
+## Function calling (M1 step 3, verified live 2026-12-09)
+
+- Request: `tools: [{functionDeclarations: [{name, description, parameters?}]}]`. No-argument tools
+  omit `parameters`; others get a minimal schema (`type`, `properties`, `required`, `enum`, `items`,
+  `description` only) because the REST reference lists a subset of OpenAPI keywords.
+- Response: `functionCall {name, args, id?}` parts. The adapter echoes the model's parts **verbatim**
+  (they may carry `thoughtSignature`), then sends `functionResponse {name, response, id?}` in a
+  `role: "user"` turn (`Content.role` must be `user` or `model`). Failed tools send `{"error": ...}`.
+- Live: "Use your local_time tool: what weekday and time is it?" → round 1 `local_time` (592/10
+  tokens), round 2 answer (655/22 tokens), shadow cost ≈ $0.0005. Not yet observed: parallel calls
+  and whether a missing signature is rejected.
+- Google's function-calling guides now document the Interactions API; this adapter stays on
+  `generateContent` (D30).
+

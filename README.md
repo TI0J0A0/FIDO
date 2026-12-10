@@ -132,5 +132,5 @@ Details: [avatar/README.md](avatar/README.md) (decision D25).
   "remember", "how are you").
 - Memory retrieval is "most recently updated, capped at 20", not relevance-ranked.
 - Working context is the current session only; cross-session continuity comes from memories.
-- No tools, web access, voice, device gateway, or autonomy (by design).
+- Only two read-only tools (`local_time`, `read_fido_state`); no web access, voice, device gateway, or autonomy (by design).
 - Single process, single owner; no concurrent clients.

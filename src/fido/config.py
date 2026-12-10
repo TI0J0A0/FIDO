@@ -55,6 +55,8 @@ class FidoConfig(BaseModel):
     provider_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     max_output_chars: int = Field(default=4000, gt=0, le=20_000)
     max_output_tokens: int = Field(default=1024, gt=0, le=32_000)
+    # Tool rounds per turn (each is a separately budgeted provider call). 0 disables tools.
+    max_tool_rounds: int = Field(default=3, ge=0, le=5)
     # Budget (application-side guard; also set limits in the provider console).
     pricing_path: Path = Field(default_factory=default_pricing_path)
     export_dir: Path = Path("exports")
@@ -98,6 +100,7 @@ _ENV_MAP = {
     "FIDO_GEMINI_THINKING_LEVEL": "gemini_thinking_level",
     "FIDO_GEMINI_TIER": "gemini_tier",
     "FIDO_MAX_OUTPUT_TOKENS": "max_output_tokens",
+    "FIDO_MAX_TOOL_ROUNDS": "max_tool_rounds",
     "FIDO_PRICING_PATH": "pricing_path",
     "FIDO_EXPORT_DIR": "export_dir",
     "FIDO_INTEREST_LEARNING": "interest_learning",

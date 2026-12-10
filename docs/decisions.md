@@ -33,6 +33,7 @@ Each entry is reversible unless stated. "Spec" refers to the M0 product specific
 | D27 | `/export` writes plaintext JSON with `O_CREAT\|O_EXCL` + mode 0600; `basic` vs `full` scope | Owner-only from the first byte, never overwrites; transcripts are opt-in because they are the most sensitive part | Adopted (M2); encryption deliberately not invented |
 | D28 | Interests: a word in the owner's messages adds +1 at most once per session, a discovery adds +2; promoted at weight 2.5; half-life 14 days computed lazily; top 5 go into context; max 100 topics; words with digits never learned; `FIDO_INTEREST_LEARNING=off` disables conversation learning | Recurrence across sessions, not one chatty evening, makes an interest; slow state kept apart from mood; inspectable (`/interests`), forgettable, resettable | Adopted (M2); thresholds are first guesses |
 | D29 | Tests run in their own tmp working directory (autouse fixture) | A test once wrote an export into the repo's `exports/`; relative default paths must never touch the repo | Firm |
+| D30 | Tools: the model only *requests*; the Core validates args (Pydantic, `extra=forbid`), checks the permission category (`read_only`, `propose`; no `act`), runs with a timeout, caps output at 2000 chars. Max 3 rounds/turn and 4 calls/round; every round is a separately budgeted call; the last round offers no tools; tool chatter is not stored | No arbitrary execution; a runaway loop can't spend more than the caps; failures go back to the model as `ok=false` instead of crashing | Adopted (M1) |
 
 ## Open issues / unresolved
 

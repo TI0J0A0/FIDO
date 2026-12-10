@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from fido.core.contracts import Expression, ProviderRequest, ProviderResponse, Usage
+from fido.core.contracts import Expression, ProviderRequest, ProviderResponse, ToolCall, Usage
 
 PREFIX = "[mock]"
 
@@ -31,6 +31,7 @@ _IDENTITY = (
     "o que é você",
     "o que e voce",
 )
+_TIME = ("what time", "que horas", "que dia", "what day", "hora é", "horas são")
 _RECALL = ("remember", "memories", "memory", "lembra", "memórias", "memorias", "memória")
 _HOW_ARE_YOU = (
     "how are you",
@@ -56,8 +57,33 @@ class MockProvider:
         pt = request.context.language == "pt-BR"
         ctx = request.context
         state = ctx.state
+        offered = {t.name for t in request.tools}
+        done = {r.name: r for rnd in request.tool_rounds for r in rnd.results}
 
-        if any(p in text for p in _IDENTITY):
+        if any(p in text for p in _TIME) and ("local_time" in offered or "local_time" in done):
+            # Deterministic tool use: ask once, then answer from the tool result.
+            if "local_time" not in done:
+                return ProviderResponse(
+                    provider_name=self.name,
+                    simulated=True,
+                    tool_calls=(ToolCall(name="local_time", call_id="mock-1"),),
+                    usage=Usage(input_tokens=len(request.user_input) // 4, output_tokens=5),
+                )
+            result = done["local_time"]
+            if result.ok:
+                when = f"{result.output.get('weekday')}, {result.output.get('local_time')}"
+                reply = (
+                    f"Pela ferramenta local_time: {when}."
+                    if pt
+                    else f"According to the local_time tool: {when}."
+                )
+            else:
+                reply = (
+                    "Tentei ver as horas, mas a ferramenta falhou."
+                    if pt
+                    else "I tried to check the time, but the tool failed."
+                )
+        elif any(p in text for p in _IDENTITY):
             reply = (
                 f"Eu sou o {ctx.assistant_name}, um personagem de software e companheiro "
                 "pessoal. Agora estou rodando num cérebro simulado (mock), não num modelo "

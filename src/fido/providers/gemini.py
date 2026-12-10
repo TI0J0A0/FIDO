@@ -22,7 +22,14 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
-from fido.core.contracts import ProviderError, ProviderRequest, ProviderResponse, Role, Usage
+from fido.core.contracts import (
+    ProviderError,
+    ProviderRequest,
+    ProviderResponse,
+    Role,
+    ToolCall,
+    Usage,
+)
 from fido.core.prompting import render_context
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -99,17 +106,58 @@ class GeminiProvider:
                 "parts": [{"text": render_context(request.context)}, {"text": request.user_input}],
             }
         )
+        # Earlier tool rounds of this turn: the model's own turn echoed VERBATIM (it may
+        # carry thought signatures), then our results as functionResponse parts.
+        for rnd in request.tool_rounds:
+            model_parts = list(rnd.model_parts) or [
+                {"functionCall": {"name": c.name, "args": c.arguments}} for c in rnd.calls
+            ]
+            contents.append({"role": "model", "parts": model_parts})
+            contents.append(
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "name": r.name,
+                                "response": r.output if r.ok else {"error": r.output},
+                                **({"id": r.call_id} if r.call_id else {}),
+                            }
+                        }
+                        for r in rnd.results
+                    ],
+                }
+            )
         generation: dict[str, Any] = {
             "maxOutputTokens": request.max_output_tokens,
             "temperature": self.temperature,
         }
         if self.thinking_level:
             generation["thinkingConfig"] = {"thinkingLevel": self.thinking_level}
-        return {
+        body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": request.system_instructions}]},
             "contents": contents,
             "generationConfig": generation,
         }
+        if request.tools:
+            body["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": t.name,
+                            "description": t.description,
+                            # no-argument tools omit `parameters` entirely
+                            **(
+                                {"parameters": t.parameters}
+                                if t.parameters.get("properties")
+                                else {}
+                            ),
+                        }
+                        for t in request.tools
+                    ]
+                }
+            ]
+        return body
 
     def generate(self, request: ProviderRequest) -> ProviderResponse:
         url = f"{API_ROOT}/{self.model}:generateContent"
@@ -148,7 +196,17 @@ class GeminiProvider:
         parts = (first.get("content") or {}).get("parts") or []
         # Skip thought summaries if any are returned; only visible text is the reply.
         text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-        if not text:
+        calls = tuple(
+            ToolCall(
+                name=str(p["functionCall"].get("name", "")),
+                arguments=p["functionCall"].get("args") or {},
+                call_id=p["functionCall"].get("id"),
+                raw=p,
+            )
+            for p in parts
+            if isinstance(p.get("functionCall"), dict)
+        )
+        if not text and not calls:
             raise ProviderError(f"empty reply (finishReason={finish or 'none'})", code="blocked")
 
         meta = data.get("usageMetadata") or {}
@@ -163,5 +221,11 @@ class GeminiProvider:
             else int(output) + int(meta.get("thoughtsTokenCount", 0)),
         )
         return ProviderResponse(
-            text=text, provider_name=self.name, simulated=False, usage=usage, finish_reason=finish
+            text=text,
+            provider_name=self.name,
+            simulated=False,
+            usage=usage,
+            finish_reason=finish,
+            tool_calls=calls,
+            model_parts=tuple(parts) if calls else (),
         )
