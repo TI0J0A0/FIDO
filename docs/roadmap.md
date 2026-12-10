@@ -10,6 +10,7 @@
 | M5: Device gateway | Authenticated API and device event simulator (incl. `device.touched {region, gesture}` from the avatar, D25) | **Started** (`fido --gateway`, voice over Tailscale Funnel, [gateway.md](gateway.md)) |
 | M6: Physical integration | ESP32-S3, display, audio, power; port the avatar's pose table to LVGL 9 | **Started** (slice 1 face + battery, slice 2 Wi-Fi voice, [firmware.md](firmware.md)) |
 | M7: Refinement | Tuning, measurements, regression suite | Planned |
+| **M8: Daily reliability** | Carry FIDO for a normal day: reconnect and recover on its own, measured battery life, safe public endpoint | **Started** (gateway hardening D40, auto-restart D41) |
 
 ## M1 plan
 
@@ -43,3 +44,25 @@
 4. **Done (2026-12-09): device audio.** Hold the board's button to talk; the gateway runs the same
    pipeline and the board plays the reply (D33, D34).
 
+## M8 plan: daily reliability (2026-12-11)
+
+Chosen from a longer "daily companion" brief; the parts that fit FIDO now, in order. Each step ends
+with a measurement or a test, and nothing consequential happens without the owner's approval.
+
+1. **Done: gateway hardening (D40).** Silent clients no longer freeze it; bad tokens throttled;
+   authenticated `/v1/status`.
+2. **Done: gateway that restarts itself (D41).** LaunchAgent; back in under 2 s after `kill -9`.
+   Pending: test after a Mac reboot and sleep.
+3. **Board connection status and recovery:** tell "Wi-Fi up" from "gateway reachable" (health check
+   every few minutes while idle), show it on the face and in the status panel, exponential backoff
+   instead of a fixed 2 s retry inside the Wi-Fi event handler. Test: stop the gateway, turn off the
+   hotspot, walk out of range; FIDO must recover without a reset.
+4. **Battery:** choose a cell that matches the board's connector and AXP2101 charging limits
+   (hardware.md), then run the power-measurement protocol and a 12-hour mixed-use profile. Optimize
+   only what the numbers show (screen brightness, sky animation, Wi-Fi duty cycle, nap policy).
+5. **Latency p50/p95** from the existing per-stage timing, cold vs. warm connection.
+
+Later, only if the above holds: a wake word with ESP-SR (custom phrases need Espressif's training
+service), background jobs (M4). Not planned: an iPhone BLE relay. The board has no internet over BLE,
+iOS limits background Bluetooth, and voice over BLE is unlikely to beat the hotspot that already
+works; BLE may still be useful later for Wi-Fi setup and status.

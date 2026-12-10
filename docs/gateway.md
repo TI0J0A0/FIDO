@@ -86,14 +86,49 @@ To rotate it, delete the Keychain item, create a new one, update sdkconfig, and 
 
 ## Running it
 
-```bash
-GEMINI_API_KEY="$(security find-generic-password -a "$USER" -s fido-gemini -w)" \
-FIDO_DEVICE_TOKEN="$(security find-generic-password -a "$USER" -s fido-device-token -w)" \
-FIDO_PROVIDER=gemini FIDO_VOICE_TTS=gemini uv run fido --gateway
-```
+As a service (recommended, D41): `python3 scripts/gateway_agent.py install`. By hand:
+`scripts/run-gateway.sh`. Both read the two secrets from the Keychain and set `FIDO_PROVIDER=gemini`,
+`FIDO_GEMINI_TIER=paid`, `FIDO_VOICE_TTS=gemini` (override any of them in the environment).
 
 By default it listens on `127.0.0.1:8787` only (`FIDO_GATEWAY_HOST`, `FIDO_GATEWAY_PORT`). It is
 single-threaded on purpose: FidoCore and SQLite live on one thread, and a voice turn is slow anyway.
+
+## Security of the public endpoint (D40)
+
+Funnel makes the gateway a **public internet endpoint**, not a tailnet-only service. Scanners find it
+(a `GET /.env` arrived within a day and got 401). Protections:
+
+| Threat | Protection |
+|---|---|
+| Anyone calling the API | Bearer token (32+ chars, Keychain), constant-time comparison; only `/v1/health` is open |
+| Token guessing / scanners | Bad tokens: 401, then 429 after 10 per minute; the owner's token always passes |
+| A client that connects and goes silent (froze the gateway before D40) | 15 s deadline on every socket read; the connection is dropped and the next one served |
+| Huge or malformed bodies | 1 MB cap (413); bad `Content-Length` (400); short bodies dropped |
+| Leaking private data in logs | Access log has no headers; events log counts and codes, never tokens, audio, transcripts, or memories |
+| Runaway cost | Budget reserved before every provider call and enforced (fail-closed); one request at a time |
+
+Diagnostics: `GET /v1/status` (authenticated) returns version, uptime, request/unauthorized/throttled/
+error counts, the last error code, the last voice timing, and spend vs. caps:
+
+```bash
+curl -s -H "Authorization: Bearer $(security find-generic-password -a "$USER" -s fido-device-token -w)" http://127.0.0.1:8787/v1/status
+```
+
+Starting it: `scripts/run-gateway.sh` reads both secrets from the Keychain and starts the gateway
+(the same command the terminal tab used, without typing the `security` calls).
+
+Automatic restart (D41): `python3 scripts/gateway_agent.py install` creates a LaunchAgent that starts
+the gateway at login and restarts it after a crash; `uninstall` is the rollback and `status` shows its
+state. Logs go to `~/Library/Logs/fido-gateway.log` (no tokens, audio, transcripts or memories; it
+is not rotated yet, so check its size now and then). Keep the project outside `~/Desktop`,
+`~/Documents` and `~/Downloads`: macOS blocks background jobs from reading them (that is why the
+project moved to `~/Developer/FIDO`).
+
+Verified 2026-12-11: after `kill -9` of the gateway, launchd started a new process in under 2 s and
+`/v1/health` answered 200. Pending: restart after a Mac reboot and after sleep; the Mac must be awake
+for Funnel to answer.
+
+Not done yet: token rotation.
 
 ## Reaching the Mac from anywhere: Tailscale Funnel (D34)
 

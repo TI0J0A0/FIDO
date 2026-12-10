@@ -22,6 +22,7 @@ Endpoints:
                    4xx/5xx -> JSON {"error": code, "message": ...}
   POST /v1/events  body: one device event JSON (the firmware's FIDO_EVT object)
   GET  /v1/visual  -> {"operational_state", "expression"}
+  GET  /v1/status   -> diagnostics: uptime, counts, last error, spend vs. caps (D40)
   GET  /v1/sync     -> {"epoch", "utc_offset"} (the board's clock and time-of-day sky, D39)
   POST /v1/reminder body {"id": n} -> spoken reminder of a finished timer (D39)
   POST /v1/topic    body {"reason": "pet" | "wake"} -> FIDO speaks first, or 204 (D39)
@@ -36,6 +37,7 @@ import io
 import json
 import time
 import wave
+from collections import deque
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
@@ -43,6 +45,7 @@ from urllib.parse import quote
 
 from pydantic import ValidationError
 
+from fido import __version__
 from fido.core.agent import FidoCore
 from fido.core.commands import CommandMatch, DeviceCommand, match_command
 from fido.core.contracts import AudioClip, Language
@@ -53,6 +56,11 @@ from fido.observability import log_event
 from fido.voice.speech import say_to_wav, speakable
 
 MAX_BODY_BYTES = 1_000_000
+# The gateway is single-threaded and reachable from the internet through Funnel (D40): a client
+# that connects and goes silent must not freeze it, so every socket read has a deadline.
+SOCKET_TIMEOUT_SECONDS = 15
+# Wrong tokens: after this many in a minute, answer 429 without checking (scanners, guessing).
+UNAUTHORIZED_PER_MINUTE = 10
 DEVICE_EVENTS = {
     EventType.DEVICE_BATTERY_UPDATED.value,
     EventType.DEVICE_CHARGING_STARTED.value,
@@ -160,6 +168,12 @@ class Gateway:
         # In memory only; after a gateway restart the board gets a generic "timer done".
         self._reminders: dict[int, tuple[str, Language]] = {}
         self._next_timer_id = 1
+        # Diagnostics for GET /v1/status (D40): counts only, never bodies or tokens.
+        self._started = time.monotonic()
+        self._counts = {"requests": 0, "unauthorized": 0, "throttled": 0, "errors": 0}
+        self._last_error: str | None = None
+        self._last_timing: str | None = None
+        self._unauthorized_at: deque[float] = deque()
 
     def authorized(self, header: str | None) -> bool:
         if not header or not header.startswith("Bearer "):
@@ -176,11 +190,24 @@ class Gateway:
         content_type: str | None = None,
         accept: str | None = None,
     ) -> Reply:
+        self._counts["requests"] += 1
         if method == "GET" and path == "/v1/health":
             return json_reply(200, {"ok": True})
         if not self.authorized(auth):
+            # The owner's token always passes (a flood of bad tokens must not lock the board out);
+            # bad tokens get 429 once they exceed the per-minute allowance.
+            now = time.monotonic()
+            while self._unauthorized_at and now - self._unauthorized_at[0] > 60:
+                self._unauthorized_at.popleft()
+            if len(self._unauthorized_at) >= UNAUTHORIZED_PER_MINUTE:
+                self._counts["throttled"] += 1
+                return error(429, "too_many_unauthorized", "slow down")
+            self._unauthorized_at.append(now)
+            self._counts["unauthorized"] += 1
             log_event("gateway.unauthorized", path=path)
             return error(401, "unauthorized")
+        if method == "GET" and path == "/v1/status":
+            return self.status()
         if method == "POST" and path == "/v1/voice":
             return self.voice(body, content_type=content_type, accept=accept)
         if method == "POST" and path == "/v1/events":
@@ -242,6 +269,7 @@ class Gateway:
         # Stage times in ms: speech-to-text, reply (incl. tool rounds), text-to-speech.
         ms = [round((b - a) * 1000) for a, b in ((t0, t1), (t1, t2), (t2, t3))]
         timing = f"stt={ms[0]} reply={ms[1]} tts={ms[2]}"
+        self._last_timing = timing
         headers = {
             "X-Fido-Expression": str(result.expression),
             "X-Fido-State": str(result.operational_state),
@@ -300,6 +328,32 @@ class Gateway:
             return None
 
     # ------------------------------------------------------------------ board extras (D39)
+
+    def record_error(self, code: str) -> None:
+        self._counts["errors"] += 1
+        self._last_error = code
+
+    def status(self) -> Reply:
+        """Authenticated diagnostics (D40): uptime, request counts, last error, last voice timing,
+        spend vs. caps. Nothing personal: no transcripts, memories, or tokens."""
+        usage = self.core.usage_summary(limit=0)
+        return json_reply(
+            200,
+            {
+                "version": __version__,
+                "uptime_s": round(time.monotonic() - self._started),
+                "provider": self.core.provider.name,
+                "counts": dict(self._counts),
+                "last_error": self._last_error,
+                "last_voice_timing": self._last_timing,
+                "spend_micro_usd": {"today": usage.today_micro, "month": usage.month_micro},
+                "limits_micro_usd": {
+                    "day": usage.limits.daily_micro,
+                    "month": usage.limits.monthly_micro,
+                },
+                "calls_today": usage.calls_today,
+            },
+        )
 
     def sync(self) -> Reply:
         """Clock for the board: Unix time and the owner's UTC offset (time-of-day sky, clock)."""
@@ -403,6 +457,7 @@ class Gateway:
 def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "FIDO-gateway/1"
+        timeout = SOCKET_TIMEOUT_SECONDS  # applied to the socket in setup() (D40)
 
         def _respond(self, reply: Reply) -> None:
             self.send_response(reply.status)
@@ -414,11 +469,26 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(reply.body)
 
         def _dispatch(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0:
+                self._respond(error(400, "bad_length"))
+                return
             if length > MAX_BODY_BYTES:
                 self._respond(error(413, "too_large", f"max {MAX_BODY_BYTES} bytes"))
                 return
-            body = self.rfile.read(length) if length else b""
+            try:
+                body = self.rfile.read(length) if length else b""
+            except (TimeoutError, ConnectionError):
+                gateway.record_error("client_timeout")
+                self.close_connection = True
+                return  # slow or vanished client: drop it, serve the next one
+            if len(body) < length:
+                gateway.record_error("short_body")
+                self.close_connection = True
+                return
             path = self.path.split("?", 1)[0]
             try:
                 reply = gateway.handle(
@@ -431,6 +501,7 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 )
             except Exception as exc:  # never crash the gateway on one bad request
                 log_event("gateway.error", error_type=type(exc).__name__)
+                gateway.record_error(type(exc).__name__)
                 reply = error(500, "internal_error")
             self._respond(reply)
 

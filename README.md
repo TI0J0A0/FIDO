@@ -146,13 +146,15 @@ cd firmware && idf.py menuconfig   # "FIDO device": Wi-Fi networks, gateway URL,
 idf.py build flash
 ```
 
-Run the gateway on the Mac and expose it once with Tailscale Funnel:
+Keep the gateway running on the Mac (starts at login, restarts after a crash; secrets come from the
+Keychain), and expose it once with Tailscale Funnel:
 
 ```bash
-FIDO_DEVICE_TOKEN="$(security find-generic-password -a "$USER" -s fido-device-token -w)" \
-GEMINI_API_KEY="$(security find-generic-password -a "$USER" -s fido-gemini -w)" \
-FIDO_PROVIDER=gemini FIDO_VOICE_TTS=gemini uv run fido --gateway
+python3 scripts/gateway_agent.py install
 ```
+
+To run it by hand instead: `scripts/run-gateway.sh`. Keep the project outside `~/Desktop`,
+`~/Documents` and `~/Downloads`: macOS blocks background services from reading them (D41).
 
 Guides: [firmware/README.md](firmware/README.md) (build, settings) · [docs/gateway.md](docs/gateway.md)
 (token, Funnel) · [docs/hardware.md](docs/hardware.md) (board) · [avatar/README.md](avatar/README.md) (character).
@@ -223,7 +225,8 @@ money, and every design decision recorded in [docs/decisions.md](docs/decisions.
 | Document | What it covers |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Components, the agent loop, personality engine |
-| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D39) and open issues |
+| [docs/ANIMATION_DESIGN_SYSTEM.md](docs/ANIMATION_DESIGN_SYSTEM.md) | How the face moves: pipeline, baseline and the 14 animation rules |
+| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D41) and open issues |
 | [docs/providers.md](docs/providers.md) | Gemini setup, pricing, function calling, audio |
 | [docs/gateway.md](docs/gateway.md) | Device API, token, Tailscale Funnel |
 | [docs/firmware.md](docs/firmware.md) | Firmware decisions, measurements, lessons |

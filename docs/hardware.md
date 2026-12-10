@@ -162,3 +162,22 @@ Slice 1 (offline face + battery) lives in [firmware/](../firmware/README.md); no
 - Actual battery percentage accuracy from the AXP2101 (it needs calibration/learning).
 - Microphone placement and quality at 1 m (for M3/M6).
 - Idle and deep-sleep current draw (measure, don't assume).
+
+## Power-measurement protocol (M8, not run yet)
+
+No battery is installed (the board shipped without one), so there are **no battery measurements yet**.
+Before connecting a cell: check the board's battery connector type and polarity, that the cell has a
+protection circuit, and that the AXP2101 charge voltage (4.2 V) and current suit its capacity. The
+connector pitch alone does not prove compatibility; never charge a swollen or damaged cell.
+
+1. **Measure on the battery side** with an inline USB-C-free meter (e.g. a shunt-based power meter
+   between cell and board). USB input readings include charging and conversion losses.
+2. **States to measure** (60 s each, record voltage, current, brightness, network): boot; idle face
+   with the sky; idle at brightness 12 (napping); Wi-Fi reconnecting; listening (button held); waiting
+   for the reply; speaking at volume 70; status panel open; timer ringing.
+3. **12-hour mixed-use profile (proposal):** 30 voice turns (~15 min talking), 10 minutes of touch,
+   2 timers, napping whenever idle (as the firmware does), Wi-Fi on the iPhone hotspot.
+4. **Budget:** a 3000 mAh cell for 12 h allows 250 mA average in theory; plan for 200 mA to leave room
+   for conversion losses, reserve and aging. Integrate energy (V x I over time), not just mAh.
+5. Report measured numbers as measured and estimates as estimates; if 12 h is not reached, name the
+   biggest consumer and the change to try next.
