@@ -229,8 +229,8 @@ money, and every design decision recorded in [docs/decisions.md](docs/decisions.
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Components, the agent loop, personality engine |
 | [docs/ANIMATION_DESIGN_SYSTEM.md](docs/ANIMATION_DESIGN_SYSTEM.md) | How the face moves: pipeline, baseline and the 14 animation rules |
-| [docs/VISUAL_DESIGN_2.md](docs/VISUAL_DESIGN_2.md) | Proposal for the 2.0 look: two eyes, ears, core, a world that reacts (V0 + V1 built) |
-| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D43) and open issues |
+| [docs/VISUAL_DESIGN_2.md](docs/VISUAL_DESIGN_2.md) | Proposal for the 2.0 look: two eyes, ears, core, a world that reacts (V0-V3 built) |
+| [docs/decisions.md](docs/decisions.md) | Decision log (D1-D45) and open issues |
 | [docs/providers.md](docs/providers.md) | Gemini setup, pricing, function calling, audio |
 | [docs/gateway.md](docs/gateway.md) | Device API, token, Tailscale Funnel |
 | [docs/firmware.md](docs/firmware.md) | Firmware decisions, measurements, lessons |

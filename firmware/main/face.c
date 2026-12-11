@@ -39,6 +39,10 @@
 #define N_RING 8             // status dots around the chest core
 #define N_STARS 14
 #define N_HEARTS 6
+#define N_SPARKS 6
+#define SPARK_PX 18
+#define N_THINK_DOTS 3
+#define CROUCH_STEP 7     // px per crouch step (V3)
 #define HEART_PX 28
 
 /* Eyes, in visor coordinates (the visor is 170x98): two pills, 34x44 at scale 1. */
@@ -58,14 +62,17 @@ typedef struct {
     float blush;      // 0..1 amber cheeks
     float wink;       // 0..1 extra lid on the right eye (confused)
     float asym;       // 0..0.2 left eye bigger, right eye smaller (curious)
+    float ear_lift;   // px, + raises both ears
+    float ear_l, ear_r;  // degrees around the ear base, + = outward/drooping, - = perked inward
 } face_pose_t;
 
 static const face_pose_t POSES[] = {
     [FACE_IDLE] = {.eye_scale = 1.0f, .eye_opa = 1.0f, .breath = 0.25f},
     [FACE_CHARGING] = {.body_y = 14, .lid = 0.15f, .smile = 0.55f, .eye_scale = 1.0f,
-                       .eye_opa = 0.85f, .breath = 0.12f, .blush = 0.3f},
+                       .eye_opa = 0.85f, .breath = 0.12f, .blush = 0.3f,
+                       .ear_lift = -3, .ear_l = 20, .ear_r = 20},
     [FACE_LOW_BATTERY] = {.body_y = 16, .lid = 0.45f, .eye_scale = 0.9f, .eye_opa = 0.6f,
-                          .breath = 0.12f},
+                          .breath = 0.12f, .ear_lift = -8, .ear_l = 45, .ear_r = 45},
 };
 
 /* What the timer draws this frame. Normally the real state; the demo (CONFIG_FIDO_FACE_DEMO)
@@ -74,7 +81,7 @@ typedef struct {
     face_state_t state;
     face_activity_t activity;
     int expression;
-    bool sleeping, alarm, pat, fake_voice;
+    bool sleeping, alarm, pat, fake_voice, offline;
 } face_look_t;
 
 /* Sky by time of day (D39): gradient top/bottom, ground, and what shows up in it. */
@@ -99,6 +106,8 @@ static struct {
     lv_obj_t *visor, *eye[2], *eye_hi[2], *mask[2], *lid[2];
     lv_obj_t *blush[2];
     lv_obj_t *ears[2];
+    int ear_set_x[2], ear_set_y[2], ear_set_k[2];  // last values given to LVGL (redraw on change)
+    float ear_twitch_t[2], next_twitch;
     lv_obj_t *core, *ring[N_RING];
     lv_obj_t *icon;  // bolt / battery / z / ?
     face_state_t state;
@@ -126,6 +135,14 @@ static struct {
     bool time_known;
     lv_obj_t *ground, *orb, *stars[N_STARS], *clouds[2];
     float cloud_x[2];
+    int mood_applied;      // sky_mood_t last painted (-1 = none yet)
+    sky_t sky_applied;
+    lv_obj_t *glow;        // charging: teal strip on the ground
+    lv_obj_t *think[N_THINK_DOTS];
+    lv_image_dsc_t spark_img;
+    lv_obj_t *sparks[N_SPARKS];
+    float spark_t[N_SPARKS], spark_x0[N_SPARKS], next_spark_t;
+    int body_set;          // rig y given to LVGL (crouch steps)
 
     // touch gestures
     lv_point_t g_start, g_last;
@@ -303,6 +320,86 @@ static void make_heart(void)
     F.heart_img.data = px;
 }
 
+/* ------------------------------------------------------------------ ear sprites (V2) */
+
+/* Turning an LVGL object (transform_rotation) renders it into a layer and rotates it pixel by
+   pixel on every frame: measured 35-40 ms frames while the ears moved (budget 28). So each angle
+   is drawn once at boot into a small ARGB8888 image in PSRAM, and moving an ear only swaps the
+   image. Angles in LVGL's sense (+ = clockwise), every EAR_STEP degrees. */
+#define EAR_STEP 5
+#define EAR_MIN_DEG (-70)
+#define EAR_MAX_DEG 70
+#define EAR_N ((EAR_MAX_DEG - EAR_MIN_DEG) / EAR_STEP + 1)
+#define EAR_W 32
+#define EAR_H 72
+#define EAR_PIVOT_X 16  // the base, inside the head shell
+#define EAR_PIVOT_Y 62
+
+typedef struct {
+    lv_image_dsc_t dsc;
+    int16_t ox, oy;  // image top-left relative to the pivot
+} ear_sprite_t;
+static ear_sprite_t s_ears[EAR_N];
+
+/* Signed distance from (x, y) to a rounded box (center cx, cy; half sizes hw, hh; radius r). */
+static float rbox_sdf(float x, float y, float cx, float cy, float hw, float hh, float r)
+{
+    float qx = fabsf(x - cx) - (hw - r), qy = fabsf(y - cy) - (hh - r);
+    float ox = fmaxf(qx, 0), oy = fmaxf(qy, 0);
+    return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0) - r;
+}
+
+static void make_ears(void)
+{
+    const float corners[4][2] = {{0, 0}, {EAR_W, 0}, {0, EAR_H}, {EAR_W, EAR_H}};
+    for (int k = 0; k < EAR_N; k++) {
+        float a = (EAR_MIN_DEG + k * EAR_STEP) * (float)M_PI / 180, c = cosf(a), sn = sinf(a);
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (int i = 0; i < 4; i++) {  // bounding box of the turned ear, around the pivot
+            float x = corners[i][0] - EAR_PIVOT_X, y = corners[i][1] - EAR_PIVOT_Y;
+            float rx = x * c - y * sn, ry = x * sn + y * c;
+            x0 = fminf(x0, rx); x1 = fmaxf(x1, rx); y0 = fminf(y0, ry); y1 = fmaxf(y1, ry);
+        }
+        int ox = (int)floorf(x0) - 1, oy = (int)floorf(y0) - 1;
+        int w = (int)ceilf(x1) + 1 - ox, h = (int)ceilf(y1) + 1 - oy;
+        uint8_t *px = heap_caps_malloc((size_t)w * h * 4, MALLOC_CAP_SPIRAM);
+        if (!px) {
+            ESP_LOGE(TAG, "no PSRAM for ear sprites");
+            return;
+        }
+        for (int py = 0; py < h; py++) {
+            for (int pxx = 0; pxx < w; pxx++) {
+                // pixel center back into the unturned ear's coordinates
+                float x = ox + pxx + 0.5f, y = oy + py + 0.5f;
+                float lx = x * c + y * sn + EAR_PIVOT_X, ly = -x * sn + y * c + EAR_PIVOT_Y;
+                float shell = rbox_sdf(lx, ly, EAR_W / 2.0f, EAR_H / 2.0f, EAR_W / 2.0f,
+                                       EAR_H / 2.0f, 16);
+                float tip = rbox_sdf(lx, ly, 16, 12, 8, 6, 6);
+                float cov = fminf(1, fmaxf(0, 0.5f - shell));    // edge coverage = antialiasing
+                float t = fminf(1, fmaxf(0, 0.5f - tip));
+                uint32_t r = (uint32_t)(((C_SHELL >> 16) & 0xFF) * (1 - t) + ((C_AMBER >> 16) & 0xFF) * t);
+                uint32_t g = (uint32_t)(((C_SHELL >> 8) & 0xFF) * (1 - t) + ((C_AMBER >> 8) & 0xFF) * t);
+                uint32_t b = (uint32_t)((C_SHELL & 0xFF) * (1 - t) + (C_AMBER & 0xFF) * t);
+                uint8_t *p = px + 4 * (py * w + pxx);
+                p[0] = (uint8_t)b;
+                p[1] = (uint8_t)g;
+                p[2] = (uint8_t)r;
+                p[3] = (uint8_t)(cov * 255);
+            }
+        }
+        ear_sprite_t *e = &s_ears[k];
+        e->ox = (int16_t)ox;
+        e->oy = (int16_t)oy;
+        e->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        e->dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
+        e->dsc.header.w = (uint32_t)w;
+        e->dsc.header.h = (uint32_t)h;
+        e->dsc.header.stride = (uint32_t)w * 4;
+        e->dsc.data_size = (uint32_t)(w * h * 4);
+        e->dsc.data = px;
+    }
+}
+
 static void spawn_heart(void)
 {
     if (!F.heart_img.data) {
@@ -352,10 +449,49 @@ static bool is_night_hour(int hour)
     return hour >= 22 || hour < 6;
 }
 
-static void apply_sky(void)
+/* V3: the world answers the state with palette swaps painted once per change (never an overlay
+   that every redraw would have to blend). */
+typedef enum {
+    MOOD_NORMAL = 0,
+    MOOD_DIM,     // listening: the world steps back
+    MOOD_BRIGHT,  // curious: a little more light
+    MOOD_NIGHT,   // sleeping: night sky whatever the hour
+    MOOD_BLACK,   // low battery: pure black, AMOLED pixels off
+    MOOD_GRAY,    // offline: no color
+} sky_mood_t;
+
+static sky_mood_t mood_for(const face_look_t *L, bool asleep)
 {
-    sky_t s = F.sky;
-    if (s == SKY_UNKNOWN) {
+    if (L->state == FACE_LOW_BATTERY) return MOOD_BLACK;
+    if (asleep) return MOOD_NIGHT;
+    if (L->offline) return MOOD_GRAY;
+    if (L->activity == FACE_LISTENING) return MOOD_DIM;
+    if (L->state == FACE_IDLE && L->activity == FACE_ACTIVITY_NONE && L->expression == 2) {
+        return MOOD_BRIGHT;
+    }
+    return MOOD_NORMAL;
+}
+
+static uint32_t tint(uint32_t c, sky_mood_t mood)
+{
+    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+    switch (mood) {
+    case MOOD_DIM: r = r * 55 / 100; g = g * 55 / 100; b = b * 55 / 100; break;
+    case MOOD_BRIGHT: r += (255 - r) * 15 / 100; g += (255 - g) * 15 / 100; b += (255 - b) * 15 / 100; break;
+    case MOOD_GRAY: {
+        int y = (r * 30 + g * 59 + b * 11) / 100 * 70 / 100;  // luma, a bit darker
+        r = g = b = y;
+        break;
+    }
+    default: break;
+    }
+    return (uint32_t)(r << 16 | g << 8 | b);
+}
+
+static void apply_sky(sky_mood_t mood)
+{
+    sky_t s = mood == MOOD_NIGHT ? SKY_NIGHT : F.sky;
+    if (s == SKY_UNKNOWN || mood == MOOD_BLACK) {
         lv_obj_set_style_bg_color(F.scr, lv_color_hex(C_BG), 0);
         lv_obj_set_style_bg_grad_dir(F.scr, LV_GRAD_DIR_NONE, 0);
         show(F.ground, false);
@@ -365,13 +501,24 @@ static void apply_sky(void)
         return;
     }
     const sky_colors_t *c = &SKIES[s];
-    lv_obj_set_style_bg_color(F.scr, lv_color_hex(c->top), 0);
-    lv_obj_set_style_bg_grad_color(F.scr, lv_color_hex(c->bottom), 0);
+    lv_obj_set_style_bg_color(F.scr, lv_color_hex(tint(c->top, mood)), 0);
+    lv_obj_set_style_bg_grad_color(F.scr, lv_color_hex(tint(c->bottom, mood)), 0);
     lv_obj_set_style_bg_grad_dir(F.scr, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_color(F.ground, lv_color_hex(c->ground), 0);
+    lv_obj_set_style_bg_color(F.ground, lv_color_hex(tint(c->ground, mood)), 0);
     show(F.ground, true);
+    show(F.orb, F.time_known && mood != MOOD_NIGHT);  // asleep by day: no sun in a night sky
     for (int i = 0; i < N_STARS; i++) show(F.stars[i], s != SKY_DAY);
     for (int i = 0; i < 2; i++) show(F.clouds[i], s == SKY_DAY || s == SKY_DAWN);
+}
+
+/* Repaint only when the hour's sky or the mood changed. */
+static void refresh_sky(sky_mood_t mood)
+{
+    if ((int)mood != F.mood_applied || F.sky != F.sky_applied) {
+        F.mood_applied = (int)mood;
+        F.sky_applied = F.sky;
+        apply_sky(mood);
+    }
 }
 
 /* Sun from 6:00 to 18:00, moon the rest of the time, along an arc behind FIDO. */
@@ -393,27 +540,118 @@ static void place_orb(void)
     lv_obj_set_style_shadow_color(F.orb, lv_color_hex(sun ? C_AMBER : 0xBFD4FF), 0);
     lv_obj_set_style_shadow_width(F.orb, sun ? 40 : 24, 0);
     lv_obj_set_style_shadow_opa(F.orb, sun ? LV_OPA_70 : LV_OPA_40, 0);
-    show(F.orb, true);
+    show(F.orb, F.mood_applied != MOOD_NIGHT && F.mood_applied != MOOD_BLACK);
 }
 
-static void tick_sky(float dt)
+/* Stars twinkle and clouds drift, unless FIDO is listening, thinking or speaking: then the world
+   holds still so he is the only thing moving. */
+static void tick_sky(float dt, bool still)
 {
-    if (F.sky == SKY_UNKNOWN) {
+    sky_t s = F.mood_applied == MOOD_NIGHT ? SKY_NIGHT : F.sky;
+    if (s == SKY_UNKNOWN || F.mood_applied == MOOD_BLACK || still) {
         return;
     }
-    if (F.sky != SKY_DAY) {  // slow twinkle (tiny areas to redraw)
+    if (s != SKY_DAY) {  // slow twinkle (tiny areas to redraw)
         for (int i = 0; i < N_STARS; i++) {
             float tw = 0.55f + 0.45f * sinf(F.t * (0.7f + 0.13f * i) + i * 1.7f);
-            float base = F.sky == SKY_NIGHT ? 1.0f : 0.35f;
-            lv_obj_set_style_bg_opa(F.stars[i], (lv_opa_t)(230 * tw * base), 0);
+            float base = s == SKY_NIGHT ? 1.0f : 0.35f;
+            // Steps of 32: each star changes about once a second instead of every frame. Every
+            // change is a separate small area to redraw and send; 14 of them per frame cost
+            // ~15 ms on average (V3).
+            set_bg_opa(F.stars[i], (lv_opa_t)((int)(230 * tw * base) & ~31));
         }
     }
-    if (F.sky == SKY_DAY || F.sky == SKY_DAWN) {  // clouds drift ~5 px/s and wrap around
+    if (s == SKY_DAY || s == SKY_DAWN) {  // clouds drift ~5 px/s and wrap around
         for (int i = 0; i < 2; i++) {
             F.cloud_x[i] += dt * (4.0f + 2.0f * i);
             if (F.cloud_x[i] > 500) F.cloud_x[i] = -130;
             lv_obj_set_x(F.clouds[i], (int32_t)F.cloud_x[i]);
         }
+    }
+}
+
+/* ------------------------------------------------------------------ world reactions (V3) */
+
+/* A four-point sparkle drawn once at boot, ARGB8888 in PSRAM (like the heart). */
+static void make_spark(void)
+{
+    uint8_t *px = heap_caps_malloc(SPARK_PX * SPARK_PX * 4, MALLOC_CAP_SPIRAM);
+    if (!px) {
+        return;
+    }
+    const float c = SPARK_PX / 2.0f;
+    for (int y = 0; y < SPARK_PX; y++) {
+        for (int x = 0; x < SPARK_PX; x++) {
+            float dx = fabsf(x + 0.5f - c) / c, dy = fabsf(y + 0.5f - c) / c;
+            // |x|^0.5 + |y|^0.5 <= 1: a star with thin points; soft 1 px edge
+            float d = sqrtf(dx) + sqrtf(dy);
+            float a = fminf(1, fmaxf(0, (1.0f - d) * c * 0.5f + 0.5f));
+            uint8_t *p = px + 4 * (y * SPARK_PX + x);
+            p[0] = 0xC8;  // pale gold
+            p[1] = 0xF0;
+            p[2] = 0xFF;
+            p[3] = (uint8_t)(a * 255);
+        }
+    }
+    F.spark_img.header.magic = LV_IMAGE_HEADER_MAGIC;
+    F.spark_img.header.cf = LV_COLOR_FORMAT_ARGB8888;
+    F.spark_img.header.w = SPARK_PX;
+    F.spark_img.header.h = SPARK_PX;
+    F.spark_img.header.stride = SPARK_PX * 4;
+    F.spark_img.data_size = SPARK_PX * SPARK_PX * 4;
+    F.spark_img.data = px;
+}
+
+static void tick_world(const face_look_t *L, bool asleep, float dt)
+{
+    // Happy: a few sparkles rise beside him.
+    bool happy = !asleep && L->state == FACE_IDLE && L->activity == FACE_ACTIVITY_NONE &&
+                 L->expression == 1 && F.spark_img.data;
+    if (happy && F.t >= F.next_spark_t) {
+        for (int i = 0; i < N_SPARKS; i++) {
+            if (F.spark_t[i] <= 0) {
+                F.spark_t[i] = 1.8f;
+                float side = (esp_random() % 2) ? 1.0f : -1.0f;
+                F.spark_x0[i] = 240 + side * frand(120, 190) - SPARK_PX / 2;
+                lv_obj_set_pos(F.sparks[i], (int32_t)F.spark_x0[i], 260);
+                show(F.sparks[i], true);
+                break;
+            }
+        }
+        F.next_spark_t = F.t + frand(0.5f, 0.9f);
+    }
+    for (int i = 0; i < N_SPARKS; i++) {
+        if (F.spark_t[i] <= 0) {
+            continue;
+        }
+        F.spark_t[i] -= dt;
+        if (F.spark_t[i] <= 0) {
+            show(F.sparks[i], false);
+            continue;
+        }
+        float p = 1 - F.spark_t[i] / 1.8f;  // 0 -> 1
+        lv_obj_set_pos(F.sparks[i], (int32_t)(F.spark_x0[i] + 6 * sinf(p * 7 + i)),
+                       (int32_t)(260 - p * 150));
+        lv_obj_set_style_image_opa(F.sparks[i], (lv_opa_t)(255 * sinf((float)M_PI * p)), 0);
+    }
+
+    // Thinking: three small dots circle above the head.
+    bool thinking = L->activity == FACE_THINKING;
+    for (int i = 0; i < N_THINK_DOTS; i++) {
+        show(F.think[i], thinking);
+        if (thinking) {
+            float a = F.t * 2.4f + i * 2 * (float)M_PI / N_THINK_DOTS;
+            lv_obj_set_pos(F.think[i], (int32_t)(240 - 4 + 46 * cosf(a)),
+                           (int32_t)(F.body_set + 6 + 9 * sinf(a)));
+        }
+    }
+
+    // Charging: a faint teal strip on the ground, pulsing slowly.
+    bool charging = L->state == FACE_CHARGING;
+    show(F.glow, charging);
+    if (charging) {
+        float pulse = 0.5f + 0.5f * sinf(F.t * 2 * (float)M_PI * 0.4f);
+        set_bg_opa(F.glow, (lv_opa_t)(((int)(40 + 140 * pulse)) & ~7));  // steps of 8: fewer redraws
     }
 }
 
@@ -490,7 +728,7 @@ static void tick_status(void)
 
 static const char *region_at(const lv_point_t *p)
 {
-    int dy = (int)F.cur.body_y;
+    int dy = F.body_set;
     if (p->x >= 155 && p->x <= 325 && p->y >= 98 + dy && p->y <= 196 + dy) return "eye";
     if (p->x >= 128 && p->x <= 352 && p->y >= 22 + dy && p->y <= 220 + dy) return "head";
     if (p->x >= 132 && p->x <= 348 && p->y > 220 + dy && p->y <= 356 + dy) return "body";
@@ -620,7 +858,7 @@ static void rebase_time(void)
 {
     float *stamps[] = {&F.t,           &F.next_blink,   &F.next_glance,         &F.last_tap_t,
                        &F.next_heart_t, &F.last_activity, &F.next_idle_act,     &F.status_until,
-                       &F.next_status_refresh};
+                       &F.next_status_refresh, &F.next_twitch, &F.next_spark_t};
     for (size_t i = 0; i < sizeof stamps / sizeof stamps[0]; i++) {
         *stamps[i] -= T_REBASE_S;
     }
@@ -633,7 +871,8 @@ static face_look_t current_look(void)
         return F.demo;
     }
 #endif
-    return (face_look_t){F.state, F.activity, F.expression, F.sleeping, F.alarm, false, false};
+    return (face_look_t){F.state, F.activity, F.expression, F.sleeping, F.alarm, false, false,
+                         !F.wifi};
 }
 
 /* The look as numbers: base pose for the power state, then the Core's expression, the voice
@@ -643,30 +882,48 @@ static face_pose_t target_pose(const face_look_t *L, bool asleep, float voice)
     face_pose_t target = POSES[L->state];
     if (L->state == FACE_IDLE) {  // the Core's expression modulates idle only (D25)
         switch (L->expression) {
-        case 1: target.smile = 0.45f; target.blush = 0.45f; break;             // happy
-        case 2: target.eye_scale = 1.08f; target.asym = 0.12f; break;          // curious
-        case 3: target.lid = 0.15f; target.breath = 0.15f; break;              // calm
-        case 4: target.lid = 0.35f; target.eye_opa = 0.8f; target.breath = 0.15f; break;  // tired
+        case 1:  // happy
+            target.smile = 0.45f; target.blush = 0.45f;
+            target.ear_lift = 2; target.ear_l = target.ear_r = 8;
+            break;
+        case 2:  // curious: one ear perked, the other tilted out
+            target.eye_scale = 1.08f; target.asym = 0.12f;
+            target.ear_lift = 4; target.ear_l = -10; target.ear_r = 25;
+            break;
+        case 3:  // calm
+            target.lid = 0.15f; target.breath = 0.15f;
+            target.ear_lift = -2; target.ear_l = target.ear_r = 6;
+            break;
+        case 4:  // tired: ears hang
+            target.lid = 0.35f; target.eye_opa = 0.8f; target.breath = 0.15f;
+            target.ear_lift = -6; target.ear_l = target.ear_r = 35;
+            break;
         default: break;
         }
         if (F.time_known && is_night_hour(F.hour)) {
             target.lid = fmaxf(target.lid, 0.2f);  // a little sleepy late at night
+            target.ear_l = fmaxf(target.ear_l, 10);
+            target.ear_r = fmaxf(target.ear_r, 10);
         }
     }
     switch (L->activity) {
     case FACE_LISTENING:  // big attentive eyes
         target.eye_scale = 1.15f; target.lid = 0; target.smile = 0; target.asym = 0;
+        target.ear_lift = 12; target.ear_l = target.ear_r = -6;  // ears up and forward
         F.look_tx = F.look_ty = 0;
         break;
     case FACE_THINKING:  // smaller eyes looking up, drifting a little
         target.eye_scale = 0.85f; target.lid = 0.05f; target.smile = 0; target.breath = 0.5f;
+        target.ear_lift = 2; target.ear_l = 0; target.ear_r = 14;  // one ear cocked
         F.look_tx = 8 + 4 * cosf(F.t * 1.6f); F.look_ty = -9 + 1.5f * sinf(F.t * 1.6f);
         break;
     case FACE_SPEAKING:
         target.eye_scale = 1.0f + 0.2f * voice; target.lid = 0; target.breath = 0.4f;
+        target.ear_lift = 3; target.ear_l = target.ear_r = 4;
         break;
     case FACE_CONFUSED:  // unequal eyes, one half shut, looking aside
         target.eye_scale = 0.95f; target.wink = 0.55f; target.asym = 0.08f; target.smile = 0;
+        target.ear_lift = 0; target.ear_l = 32; target.ear_r = -8;  // one ear down, one up
         F.look_tx = 14; F.look_ty = -4;
         break;
     default:
@@ -675,15 +932,22 @@ static face_pose_t target_pose(const face_look_t *L, bool asleep, float voice)
     if (asleep) {
         target.lid = 0.9f; target.smile = 0; target.blush = 0; target.eye_opa = 0.45f;
         target.breath = 0.08f; target.wink = 0; target.asym = 0;
+        target.ear_lift = -12; target.ear_l = target.ear_r = 65;  // ears flat to the sides
         F.look_tx = 0; F.look_ty = 6;
     }
     if (F.yawn_t > 0) {  // eyes squeeze shut and open wide
         float a = sinf((float)M_PI * (1 - F.yawn_t / 2.2f));
         target.lid = fmaxf(target.lid, 0.65f * a);
         target.smile = fmaxf(target.smile, 0.4f * a);
+        target.ear_l += 25 * a;
+        target.ear_r += 25 * a;
     }
     if (F.stretch_t > 0) {
-        target.body_y += 12 * sinf((float)M_PI * (1 - F.stretch_t / 2.0f));
+        // A stretch: ears up, eyes squeezed. The body stays put: moving it redraws most of the
+        // screen (V3).
+        float a = sinf((float)M_PI * (1 - F.stretch_t / 2.0f));
+        target.ear_lift += 10 * a;
+        target.lid = fmaxf(target.lid, 0.5f * a);
     }
     if (F.sweep_t > 0) {
         F.look_tx = 20 * cosf((float)M_PI * F.sweep_t / 2.4f);
@@ -694,13 +958,16 @@ static face_pose_t target_pose(const face_look_t *L, bool asleep, float voice)
         target.blush = 1.0f;
         target.lid = fminf(target.lid, 0.1f);
         target.wink = 0;
+        target.ear_lift = -10; target.ear_l = target.ear_r = 55;  // ears back, flattened
     }
     if (F.trick_t > 0) {
         target.smile = 0.8f; target.blush = 0.8f; target.lid = 0;
+        target.ear_lift = 6; target.ear_l = target.ear_r = 0;
     }
     if (L->alarm) {
         target.eye_scale = 1.25f; target.lid = 0; target.smile = 0; target.eye_opa = 1;
         target.blush = 0; target.wink = 0; target.asym = 0;
+        target.ear_lift = 14; target.ear_l = target.ear_r = -10;
         F.look_tx = 0; F.look_ty = -4;
     }
     return target;
@@ -730,6 +997,59 @@ static void draw_eyes(float blink)
         int d = (int)(w * 1.6f);
         lv_obj_set_pos(F.mask[i], cx - d / 2, (int32_t)(y + h - F.cur.smile * h * 0.8f));
         lv_obj_set_size(F.mask[i], d, d);
+    }
+}
+
+/* Ears (V2): each turns around its base (eased pose angle plus quick extras: a random twitch, a
+   happy wag, the trick's wiggle, the alarm's shiver) and rises or drops with ear_lift. Each angle
+   is a pre-drawn sprite (make_ears); LVGL only hears about a new sprite or position, so still
+   ears cost nothing. */
+static void draw_ears(const face_look_t *L, bool asleep, float voice, float dt, float hop)
+{
+    bool calm_idle = !asleep && L->activity == FACE_ACTIVITY_NONE && !L->alarm && F.pat_t <= 0 &&
+                     F.trick_t <= 0;
+    if (calm_idle && F.t >= F.next_twitch) {
+        F.ear_twitch_t[esp_random() % 2] = 0.3f;
+        F.next_twitch = F.t + frand(4, 10);
+    }
+    for (int i = 0; i < 2; i++) {
+        float rot = i == 0 ? F.cur.ear_l : F.cur.ear_r;
+        float lift = F.cur.ear_lift;
+        if (F.ear_twitch_t[i] > 0) {
+            F.ear_twitch_t[i] -= dt;
+            rot += 14 * sinf((float)M_PI * fmaxf(0, F.ear_twitch_t[i]) / 0.3f);
+        }
+        float side = i == 0 ? 1.0f : -1.0f;  // the two ears move in opposite phase
+        if (F.trick_t > 0) {
+            rot += 18 * side * sinf(F.t * 2 * (float)M_PI * 3);
+        } else if (L->alarm) {
+            rot += 7 * side * sinf(F.t * 2 * (float)M_PI * 6);
+        } else if (calm_idle && L->state == FACE_IDLE && L->expression == 1) {
+            rot += 5 * side * sinf(F.t * 2 * (float)M_PI * 1.2f);  // happy wag
+        }
+        if (L->activity == FACE_SPEAKING) {
+            lift += 6 * voice;
+        }
+        int deg = (int)lroundf(rot);
+        int lv_deg = i == 0 ? -deg : deg;  // LVGL sense: + = clockwise; the left ear mirrors
+        int k = (int)lroundf((float)(lv_deg - EAR_MIN_DEG) / EAR_STEP);
+        k = k < 0 ? 0 : (k >= EAR_N ? EAR_N - 1 : k);
+        if (!s_ears[k].dsc.data) {
+            continue;  // sprites missing (no PSRAM): keep the ears as they are
+        }
+        // pivot in rig coordinates: the base of each ear inside the head shell
+        int pivot_x = 120 + (i == 0 ? 20 : 188) + EAR_PIVOT_X;
+        int pivot_y = (int)lroundf(14 + hop + 8 - lift) + EAR_PIVOT_Y;
+        int x = pivot_x + s_ears[k].ox, y = pivot_y + s_ears[k].oy;
+        if (k != F.ear_set_k[i]) {
+            F.ear_set_k[i] = k;
+            lv_image_set_src(F.ears[i], &s_ears[k].dsc);
+        }
+        if (x != F.ear_set_x[i] || y != F.ear_set_y[i]) {
+            F.ear_set_x[i] = x;
+            F.ear_set_y[i] = y;
+            lv_obj_set_pos(F.ears[i], x, y);
+        }
     }
 }
 
@@ -801,6 +1121,7 @@ static const demo_step_t DEMO[] = {
     {"charging", {.state = FACE_CHARGING}},
     {"low_battery", {.state = FACE_LOW_BATTERY}},
     {"alarm", {.state = FACE_IDLE, .alarm = true}},
+    {"offline", {.state = FACE_IDLE, .offline = true}},
 };
 
 static void demo_next(lv_timer_t *t)
@@ -859,9 +1180,17 @@ static void tick(lv_timer_t *timer)
     F.cur.blush = approach(F.cur.blush, target.blush, 0.12f);
     F.cur.wink = approach(F.cur.wink, target.wink, 0.2f);
     F.cur.asym = approach(F.cur.asym, target.asym, 0.15f);
+    F.cur.ear_lift = approach(F.cur.ear_lift, target.ear_lift, 0.18f);
+    F.cur.ear_l = approach(F.cur.ear_l, target.ear_l, 0.18f);
+    F.cur.ear_r = approach(F.cur.ear_r, target.ear_r, 0.18f);
 
-    // Body: only the eased crouch, so it settles and then stays still.
-    lv_obj_set_y(F.rig, (int32_t)lroundf(F.cur.body_y));
+    // Body: the crouch moves the whole character, which redraws most of the screen (~66 ms a frame).
+    // So it lands in CROUCH_STEP px steps: two slow frames per crouch instead of ~30 (V3).
+    int body = (int)lroundf(F.cur.body_y / CROUCH_STEP) * CROUCH_STEP;
+    if (body != F.body_set) {
+        F.body_set = body;
+        lv_obj_set_y(F.rig, body);
+    }
 
     // Head hops only for the short double-tap trick. Moving the 240x210 head redraws all of it
     // every frame: measured 32-34 ms average when it hopped through petting and the alarm
@@ -904,20 +1233,7 @@ static void tick(lv_timer_t *timer)
         set_shadow_opa(F.blush[i], b);
     }
 
-    // Ears: each twitches on its own rhythm; flat while patted or yawning; up when listening.
-    for (int i = 0; i < 2; i++) {
-        float y = 8;
-        if (L.activity == FACE_LISTENING || L.alarm) {
-            y -= 12;
-        } else if (F.trick_t > 0) {
-            y -= (fmodf(F.t * 6 + i, 2.0f) < 1.0f) ? 14 : 0;  // alternate wiggle
-        } else if (asleep || F.pat_t > 0 || F.yawn_t > 0 || L.state == FACE_LOW_BATTERY) {
-            y += 12;
-        } else if (fmodf(F.t + i * 3.1f, i ? 8.3f : 6.7f) < 0.35f) {
-            y -= 10;
-        }
-        lv_obj_set_y(F.ears[i], (int32_t)y);
-    }
+    draw_ears(&L, asleep, voice, dt, hop);
 
     draw_chest(&L, asleep, voice);
 
@@ -927,7 +1243,11 @@ static void tick(lv_timer_t *timer)
                                   0);
     }
 
-    tick_sky(dt);
+    bool still = L.activity == FACE_LISTENING || L.activity == FACE_THINKING ||
+                 L.activity == FACE_SPEAKING;
+    refresh_sky(mood_for(&L, asleep));
+    tick_sky(dt, still);
+    tick_world(&L, asleep, dt);
     tick_hearts(dt);
     tick_status();
 
@@ -952,12 +1272,31 @@ static void build_sky(lv_obj_t *scr)
         F.clouds[i] = box(scr, (int)F.cloud_x[i], i ? 250 : 58, i ? 110 : 130, 30, 15, 0xFFFFFF);
         lv_obj_set_style_bg_opa(F.clouds[i], LV_OPA_60, 0);
     }
+    // Charging glow on the ground's top edge (V3).
+    F.glow = box(scr, 110, 398, 260, 4, 2, C_TEAL);
+    lv_obj_set_style_bg_opa(F.glow, 0, 0);
+    show(F.glow, false);
     F.sky = SKY_UNKNOWN;
-    apply_sky();
+    F.mood_applied = -1;
+    F.sky_applied = SKY_UNKNOWN;
+    refresh_sky(MOOD_NORMAL);
 }
 
 static void build_overlays(lv_obj_t *scr)
 {
+    // World reactions in front of the sky (V3): sparkles (happy), dots (thinking).
+    make_spark();
+    for (int i = 0; i < N_SPARKS; i++) {
+        F.sparks[i] = lv_image_create(scr);
+        lv_image_set_src(F.sparks[i], &F.spark_img);
+        lv_obj_set_clickable(F.sparks[i], false);
+        show(F.sparks[i], false);
+    }
+    for (int i = 0; i < N_THINK_DOTS; i++) {
+        F.think[i] = box(scr, 240, 20, 8, 8, LV_RADIUS_CIRCLE, C_TEAL);
+        lv_obj_set_style_bg_opa(F.think[i], LV_OPA_80, 0);
+        show(F.think[i], false);
+    }
     make_heart();
     for (int i = 0; i < N_HEARTS; i++) {
         F.hearts[i] = lv_image_create(scr);
@@ -1049,18 +1388,23 @@ void face_create(face_touch_cb_t on_touch)
     lv_obj_set_style_text_color(f, lv_color_hex(0x7A5410), 0);
     lv_obj_center(f);
 
-    // Head group at (120, 14): ears (amber tips), shell, visor. It moves as one small area.
+    // Ears (V2): sprites in the rig, drawn behind the head, so they can turn past the head's box
+    // without making the head group bigger. draw_ears places them on the first tick.
+    make_ears();
+    for (int i = 0; i < 2; i++) {
+        F.ears[i] = lv_image_create(F.rig);
+        lv_obj_set_clickable(F.ears[i], false);
+        F.ear_set_k[i] = -1;
+    }
+    F.next_twitch = 5.0f;
+
+    // Head group at (120, 14): shell and visor. It moves as one small area.
     F.head = lv_obj_create(F.rig);
     lv_obj_remove_style_all(F.head);
     lv_obj_set_pos(F.head, 120, 14);
     lv_obj_set_size(F.head, 240, 210);
     lv_obj_set_clickable(F.head, false);
     lv_obj_set_scrollable(F.head, false);
-    F.ears[0] = box(F.head, 20, 8, 32, 72, 16, C_SHELL);
-    F.ears[1] = box(F.head, 188, 8, 32, 72, 16, C_SHELL);
-    for (int i = 0; i < 2; i++) {
-        box(F.ears[i], 8, 6, 16, 12, 6, C_AMBER);
-    }
     box(F.head, 8, 56, 224, 150, 58, C_SHELL);
     box(F.head, 88, 69, 64, 3, 1, C_SEAM);                        // forehead seam
     box(F.head, 14, 124, 8, 8, LV_RADIUS_CIRCLE, C_DETAIL);       // side bolts
@@ -1138,8 +1482,7 @@ void face_set_state(face_state_t state)
         lv_obj_set_style_text_color(F.icon, lv_color_hex(C_RED), 0);
         break;
     default:
-        lv_label_set_text(F.icon, F.sleeping ? "z" : "");
-        lv_obj_set_style_text_color(F.icon, lv_color_hex(C_TEAL), 0);
+        lv_label_set_text(F.icon, "");  // V3: sleep shows in the eyes, ears and night sky, no "z"
         break;
     }
 }
@@ -1149,12 +1492,7 @@ void face_set_activity(face_activity_t activity)
     F.activity = activity;
     F.voice_level = 0;
     poke();
-    if (activity == FACE_CONFUSED) {
-        lv_label_set_text(F.icon, "?");
-        lv_obj_set_style_text_color(F.icon, lv_color_hex(C_AMBER), 0);
-    } else {
-        face_set_state(F.state);  // restore the power icon (or none)
-    }
+    face_set_state(F.state);  // V3: confusion shows in the eyes and ears, no "?"
 }
 
 void face_set_voice_level(float level)
@@ -1177,7 +1515,7 @@ void face_set_sleeping(bool sleeping)
 {
     F.sleeping = sleeping;
     poke();
-    face_set_state(F.state);  // power icon wins; otherwise "z" while sleeping
+    face_set_state(F.state);
 }
 
 bool face_is_sleeping(void)
@@ -1191,11 +1529,8 @@ void face_set_time(int hour, int minute)
     F.hour = hour;
     F.minute = minute;
     F.time_known = true;
-    sky_t s = sky_for(hour);
-    if (first || s != F.sky) {
-        F.sky = s;
-        apply_sky();
-    }
+    (void)first;
+    F.sky = sky_for(hour);  // tick() repaints when it changed (refresh_sky)
     place_orb();
 }
 

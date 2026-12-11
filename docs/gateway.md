@@ -125,8 +125,8 @@ is not rotated yet, so check its size now and then). Keep the project outside `~
 project moved to `~/Developer/FIDO`).
 
 Verified 2026-12-11: after `kill -9` of the gateway, launchd started a new process in under 2 s and
-`/v1/health` answered 200. Pending: restart after a Mac reboot and after sleep; the Mac must be awake
-for Funnel to answer.
+`/v1/health` answered 200. The owner also checked that FIDO answers again after a Mac reboot (once
+logged in) and after the Mac sleeps and wakes. The Mac must be awake for Funnel to answer.
 
 Not done yet: token rotation.
 

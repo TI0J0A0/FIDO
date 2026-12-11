@@ -91,8 +91,8 @@ board never talks to a weather API.
 |---|---|---|
 | V0 | Prerequisites from the animation plan: M1a (time-based motion) and M1b (worst frame in `perf:`) | Same look; the log shows spikes |
 | V1 | Two eyes, cheeks, chest core and ring, palette 2.0, `FIDO_FACE_DEMO` | Every state readable on the board; p95 ≤ 28 ms, worst frame logged |
-| V2 | Articulated ears | Ear poses per state; perf unchanged within 2 ms |
-| V3 | Background reactions per state (section 2), `z` and `?` removed | Demo cycle on the board; perf within budget |
+| V2 | Articulated ears (done, section 7b) | Ear poses per state; perf unchanged within 2 ms |
+| V3 | Background reactions per state (section 2), `z` and `?` removed (done, section 7c) | Demo cycle on the board; perf within budget |
 | V4 | Head tilt experiment, then keep or fall back | Measured cost written down; decision recorded |
 | V5 | World: date events first (Christmas, birthday); weather only after the owner picks a source | Each effect within budget |
 | V6a | FIDO in the scene (section 8): a small far FIDO walks along the horizon | Walk cycle on the board; perf within budget while walking |
@@ -129,6 +129,68 @@ change of look, so a window right after a change includes the transition:
 
 The interactive mockup in the conversation (browser canvas at 480×480, same geometry as `face.c`) is a
 design aid only: browser timing says nothing about the board.
+
+## 7b. V2 results: articulated ears (2026-12-10, day sky, brightness 80)
+
+Built: each ear turns around its base, with an eased pose per state (`ear_lift`, `ear_l`, `ear_r` in
+`face_pose_t`) plus quick extras: a random twitch every 4-10 s, a happy wag, a wiggle for the
+double-tap trick, a shiver in the alarm, and a bob with the voice while speaking.
+
+| Look | Ears |
+|---|---|
+| neutral | upright, a twitch now and then |
+| happy | slightly out, gentle wag |
+| curious | left perked, right tilted out |
+| calm / tired | relaxed / hanging |
+| listening | up and forward |
+| thinking | one ear cocked |
+| confused | one down, one up |
+| affection | back and flat |
+| sleeping | flat to the sides |
+| charging / low battery | relaxed / hanging |
+| alarm | up, shivering |
+
+- **First try, measured and dropped:** turning the ear objects with LVGL's `transform_rotation`
+  renders each ear into a layer and rotates it pixel by pixel: 35-40 ms frames whenever an ear moved,
+  up to 25-29 frames over budget per 5 s. Moving the ears out of the head group did not help.
+- **What shipped:** every 5 degrees from -70 to 70 is drawn once at boot (rounded-box distance field,
+  antialiased edges) into ARGB8888 sprites in PSRAM; moving an ear swaps the sprite. Cost: 556 KB of
+  PSRAM and ~0.7 s more at boot.
+- **A/B on the board, same session and sky, demo build** (V1 vs V2, per 5 s window): averages equal
+  or within 2 ms in most looks, up to 3 ms in three windows (speaking, confused, alarm); worst frames
+  25-35 ms while ears change pose (V1: 19-31). The crouch spikes (66-70 ms) are unchanged.
+- Normal build, neutral: avg 4-5 ms, worst 17-22 ms, 0 frames over budget.
+- **Not verified:** how the poses read to a person.
+
+## 7c. V3 results: the world reacts, cheaper crouch and night sky (2026-12-10)
+
+Built (cheap versions from section 2):
+
+| Look | World |
+|---|---|
+| listening | sky dimmed (palette at 55%), clouds and stars hold still |
+| thinking | three teal dots circle above the head; sky holds still |
+| speaking | sky holds still |
+| happy | pale-gold sparkles rise beside him (6 images sharing one sprite) |
+| curious | sky 15% lighter |
+| sleeping | night sky whatever the hour, no sun |
+| charging | faint teal strip on the ground, slow pulse |
+| low battery | pure black sky, nothing else drawn |
+| offline (Wi-Fi down) | gray palette (luma of the hour's sky, a bit darker) |
+
+- The `z` (sleep) and `?` (confused) head icons are gone: eyes, ears and the sky carry those. The bolt
+  and battery icons stay.
+- Each sky change is one palette swap: one full-screen frame (~56-67 ms), not an overlay.
+- **Crouch in steps:** the eased crouch now lands in 7 px steps, so a crouch costs two slow frames
+  instead of about a second of them. The idle stretch no longer moves the body (ears up, eyes squeezed).
+- **Night sky, found while measuring:** the 14 twinkling stars changed opacity every frame, each a
+  separate small area to redraw and send: ~15-24 ms average at night (also in V1). Opacity now moves in
+  steps of 32, so each star changes about once a second.
+- **A/B on the board, same session, night sky, demo build** (per 5 s window): V2 averaged 15-24 ms with
+  up to 20 frames over budget; V3 averages 2-12 ms with 0-6 over (mostly the single palette-swap or
+  crouch-step frames). Normal build at night, neutral: avg 5-6 ms, worst 18-22 ms, 0 over.
+- The demo now includes an `offline` look.
+- **Not verified:** how the world reactions read to a person.
 
 ## 8. FIDO in the scene (owner idea, 2026-12-10; stages V6a-c)
 
