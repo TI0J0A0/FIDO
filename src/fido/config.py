@@ -70,6 +70,11 @@ class FidoConfig(BaseModel):
     # follows the style prefix instead of reading it aloud (docs/providers.md).
     voice_style: bool = False
     topic_min_minutes: float = Field(default=20.0, ge=1, le=1440)  # FIDO speaks first (D39)
+    # Owner's birthday as "MM-DD" for the board's confetti (D47). Personal data: set it in the
+    # git-ignored data/owner.env (read by scripts/run-gateway.sh) or the environment, never in git.
+    owner_birthday: str | None = Field(
+        default=None, pattern=r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    )
     # Device gateway (M5). Loopback by default; the board reaches it via Tailscale Funnel (D34).
     gateway_host: str = Field(default="127.0.0.1", pattern=r"^[0-9a-fA-F.:]{2,45}$")
     gateway_port: int = Field(default=8787, ge=1024, le=65535)
@@ -124,6 +129,7 @@ _ENV_MAP = {
     "FIDO_VOICE_TTS": "voice_tts",
     "FIDO_VOICE_STYLE": "voice_style",
     "FIDO_TOPIC_MIN_MINUTES": "topic_min_minutes",
+    "FIDO_OWNER_BIRTHDAY": "owner_birthday",
     "FIDO_GATEWAY_HOST": "gateway_host",
     "FIDO_GATEWAY_PORT": "gateway_port",
     "FIDO_PRICING_PATH": "pricing_path",

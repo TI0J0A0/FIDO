@@ -42,7 +42,12 @@
 #define N_SPARKS 6
 #define SPARK_PX 18
 #define N_THINK_DOTS 3
+#define N_BULBS 11        // date events (D47): garland lights
+#define N_CONFETTI 10
+#define CONFETTI_S 4.0f   // one confetti burst lasts this long
+#define CONFETTI_EVERY_S 180.0f
 #define CROUCH_STEP 7     // px per crouch step (V3)
+#define TILT_PX 5         // eye height difference at full fake tilt, each way (V4)
 #define HEART_PX 28
 
 /* Eyes, in visor coordinates (the visor is 170x98): two pills, 34x44 at scale 1. */
@@ -64,6 +69,7 @@ typedef struct {
     float asym;       // 0..0.2 left eye bigger, right eye smaller (curious)
     float ear_lift;   // px, + raises both ears
     float ear_l, ear_r;  // degrees around the ear base, + = outward/drooping, - = perked inward
+    float tilt;       // -1..1 fake head tilt: one eye higher than the other (V4)
 } face_pose_t;
 
 static const face_pose_t POSES[] = {
@@ -82,6 +88,7 @@ typedef struct {
     face_activity_t activity;
     int expression;
     bool sleeping, alarm, pat, fake_voice, offline;
+    face_event_t event;
 } face_look_t;
 
 /* Sky by time of day (D39): gradient top/bottom, ground, and what shows up in it. */
@@ -143,6 +150,12 @@ static struct {
     lv_obj_t *sparks[N_SPARKS];
     float spark_t[N_SPARKS], spark_x0[N_SPARKS], next_spark_t;
     int body_set;          // rig y given to LVGL (crouch steps)
+    // date events (D47)
+    face_event_t event, event_shown;
+    lv_obj_t *bulbs[N_BULBS];
+    int bulb_phase;
+    lv_obj_t *confetti[N_CONFETTI];
+    float conf_t, conf_x0[N_CONFETTI], conf_speed[N_CONFETTI], next_burst;
 
     // touch gestures
     lv_point_t g_start, g_last;
@@ -602,11 +615,84 @@ static void make_spark(void)
     F.spark_img.data = px;
 }
 
+/* Date events (D47). The garland's bulbs blink in a slow chase: all change together a little
+   more than once a second (one frame of tiny areas), never every frame. Confetti falls in short
+   bursts (on arrival, every few minutes, on a double tap), with few pieces and only at the sides,
+   because each moving piece is an area to redraw on every frame of the burst. */
+static const uint32_t BULB_XMAS[] = {0xFF4D4D, 0x4DE07A, 0xFFB547, 0x4DF5D8};
+static const uint32_t BULB_BDAY[] = {0xFF8FC7, 0x8FD3FF, 0xFFE08F, 0xB99CFF};
+
+static void start_confetti(void)
+{
+    F.conf_t = CONFETTI_S;
+    for (int i = 0; i < N_CONFETTI; i++) {
+        // Only beside FIDO: a piece crossing his head forces the eye glows to be recomputed
+        // (measured: 18 pieces anywhere averaged 41 ms a frame during a burst).
+        F.conf_x0[i] = i % 2 ? frand(10, 96) : frand(372, 458);
+        F.conf_speed[i] = frand(70, 130);  // px per second
+        show(F.confetti[i], true);
+    }
+    F.next_burst = F.t + CONFETTI_EVERY_S;
+}
+
+static void tick_event(const face_look_t *L, bool asleep, float dt)
+{
+    face_event_t ev = L->state == FACE_LOW_BATTERY ? FACE_EVENT_NONE : L->event;
+    if (ev != F.event_shown) {  // paint the garland once per change
+        F.event_shown = ev;
+        const uint32_t *pal = ev == FACE_EVENT_BIRTHDAY ? BULB_BDAY : BULB_XMAS;
+        for (int i = 0; i < N_BULBS; i++) {
+            show(F.bulbs[i], ev != FACE_EVENT_NONE);
+            set_bg_color(F.bulbs[i], pal[i % 4]);  // no glow: a shadow is recomputed on every redraw
+        }
+        F.bulb_phase = -1;
+        if (ev == FACE_EVENT_BIRTHDAY && !asleep) {
+            start_confetti();
+        }
+    }
+    if (ev != FACE_EVENT_NONE) {
+        int phase = asleep ? 0 : (int)(F.t * 1.2f) % 3;
+        if (phase != F.bulb_phase) {
+            F.bulb_phase = phase;
+            for (int i = 0; i < N_BULBS; i++) {
+                bool on = asleep ? false : (i % 3) != phase;
+                set_bg_opa(F.bulbs[i], on ? LV_OPA_COVER : LV_OPA_30);
+            }
+        }
+    }
+    if (ev == FACE_EVENT_BIRTHDAY && !asleep && F.t >= F.next_burst && F.conf_t <= 0) {
+        start_confetti();
+    }
+    if (F.conf_t > 0) {
+        F.conf_t -= dt;
+        float age = CONFETTI_S - F.conf_t;
+        // LVGL keeps at most 32 dirty areas per frame and redraws the whole screen past that
+        // (~70 ms). Each move adds two (old and new place), so half the pieces move on each tick.
+        static int parity;
+        parity ^= 1;
+        for (int i = 0; i < N_CONFETTI; i++) {
+            if (F.conf_t > 0 && ev == FACE_EVENT_BIRTHDAY && (i & 1) != parity) {
+                continue;
+            }
+            if (F.conf_t <= 0 || ev != FACE_EVENT_BIRTHDAY) {
+                show(F.confetti[i], false);
+                continue;
+            }
+            float y = -20 + age * F.conf_speed[i] - (i % 5) * 30;  // staggered start
+            float x = F.conf_x0[i] + 14 * sinf(age * 3 + i);
+            lv_obj_set_pos(F.confetti[i], (int32_t)x, (int32_t)y);
+        }
+        if (F.conf_t <= 0) {
+            F.conf_t = 0;
+        }
+    }
+}
+
 static void tick_world(const face_look_t *L, bool asleep, float dt)
 {
     // Happy: a few sparkles rise beside him.
     bool happy = !asleep && L->state == FACE_IDLE && L->activity == FACE_ACTIVITY_NONE &&
-                 L->expression == 1 && F.spark_img.data;
+                 L->expression == 1 && F.spark_img.data && F.conf_t <= 0;  // not with confetti
     if (happy && F.t >= F.next_spark_t) {
         for (int i = 0; i < N_SPARKS; i++) {
             if (F.spark_t[i] <= 0) {
@@ -653,6 +739,8 @@ static void tick_world(const face_look_t *L, bool asleep, float dt)
         float pulse = 0.5f + 0.5f * sinf(F.t * 2 * (float)M_PI * 0.4f);
         set_bg_opa(F.glow, (lv_opa_t)(((int)(40 + 140 * pulse)) & ~7));  // steps of 8: fewer redraws
     }
+
+    tick_event(L, asleep, dt);
 }
 
 /* ------------------------------------------------------------------ status panel and timer */
@@ -806,6 +894,9 @@ static void on_release(lv_event_t *e)
         if (F.t - F.last_tap_t < 0.4f) {
             F.last_tap_t = -10;
             F.trick_t = 1.6f;  // double tap: a happy double hop with wiggling ears
+            if (F.event == FACE_EVENT_BIRTHDAY) {
+                start_confetti();
+            }
             spawn_heart();
             spawn_heart();
             notify(F.g_region, "double_tap");
@@ -858,7 +949,7 @@ static void rebase_time(void)
 {
     float *stamps[] = {&F.t,           &F.next_blink,   &F.next_glance,         &F.last_tap_t,
                        &F.next_heart_t, &F.last_activity, &F.next_idle_act,     &F.status_until,
-                       &F.next_status_refresh, &F.next_twitch, &F.next_spark_t};
+                       &F.next_status_refresh, &F.next_twitch, &F.next_spark_t, &F.next_burst};
     for (size_t i = 0; i < sizeof stamps / sizeof stamps[0]; i++) {
         *stamps[i] -= T_REBASE_S;
     }
@@ -872,7 +963,7 @@ static face_look_t current_look(void)
     }
 #endif
     return (face_look_t){F.state, F.activity, F.expression, F.sleeping, F.alarm, false, false,
-                         !F.wifi};
+                         !F.wifi, F.event};
 }
 
 /* The look as numbers: base pose for the power state, then the Core's expression, the voice
@@ -888,7 +979,7 @@ static face_pose_t target_pose(const face_look_t *L, bool asleep, float voice)
             break;
         case 2:  // curious: one ear perked, the other tilted out
             target.eye_scale = 1.08f; target.asym = 0.12f;
-            target.ear_lift = 4; target.ear_l = -10; target.ear_r = 25;
+            target.ear_lift = 4; target.ear_l = -10; target.ear_r = 25; target.tilt = 1;
             break;
         case 3:  // calm
             target.lid = 0.15f; target.breath = 0.15f;
@@ -924,6 +1015,7 @@ static face_pose_t target_pose(const face_look_t *L, bool asleep, float voice)
     case FACE_CONFUSED:  // unequal eyes, one half shut, looking aside
         target.eye_scale = 0.95f; target.wink = 0.55f; target.asym = 0.08f; target.smile = 0;
         target.ear_lift = 0; target.ear_l = 32; target.ear_r = -8;  // one ear down, one up
+        target.tilt = -1;
         F.look_tx = 14; F.look_ty = -4;
         break;
     default:
@@ -982,7 +1074,10 @@ static void draw_eyes(float blink)
     for (int i = 0; i < 2; i++) {
         float s = F.cur.eye_scale * (i == 0 ? 1 + F.cur.asym : 1 - F.cur.asym);
         int w = (int)(EYE_W * s), h = (int)(EYE_H * s);
-        int cx = EYE_X[i] + (int)F.look_x, cy = EYE_Y + (int)F.look_y;
+        // V4: a real head rotation measured 80-122 ms frames (every blink re-renders and turns the
+        // whole head), so the tilt is faked: one eye a few px higher than the other.
+        int tilt_dy = (int)lroundf(F.cur.tilt * TILT_PX) * (i == 0 ? -1 : 1);
+        int cx = EYE_X[i] + (int)F.look_x, cy = EYE_Y + (int)F.look_y + tilt_dy;
         int x = cx - w / 2, y = cy - h / 2;
         lv_obj_set_pos(F.eye[i], x, y);
         lv_obj_set_size(F.eye[i], w, h);
@@ -1122,6 +1217,8 @@ static const demo_step_t DEMO[] = {
     {"low_battery", {.state = FACE_LOW_BATTERY}},
     {"alarm", {.state = FACE_IDLE, .alarm = true}},
     {"offline", {.state = FACE_IDLE, .offline = true}},
+    {"christmas", {.state = FACE_IDLE, .event = FACE_EVENT_CHRISTMAS}},
+    {"birthday", {.state = FACE_IDLE, .event = FACE_EVENT_BIRTHDAY, .expression = 1}},
 };
 
 static void demo_next(lv_timer_t *t)
@@ -1181,6 +1278,7 @@ static void tick(lv_timer_t *timer)
     F.cur.wink = approach(F.cur.wink, target.wink, 0.2f);
     F.cur.asym = approach(F.cur.asym, target.asym, 0.15f);
     F.cur.ear_lift = approach(F.cur.ear_lift, target.ear_lift, 0.18f);
+    F.cur.tilt = approach(F.cur.tilt, target.tilt, 0.15f);
     F.cur.ear_l = approach(F.cur.ear_l, target.ear_l, 0.18f);
     F.cur.ear_r = approach(F.cur.ear_r, target.ear_r, 0.18f);
 
@@ -1272,6 +1370,14 @@ static void build_sky(lv_obj_t *scr)
         F.clouds[i] = box(scr, (int)F.cloud_x[i], i ? 250 : 58, i ? 110 : 130, 30, 15, 0xFFFFFF);
         lv_obj_set_style_bg_opa(F.clouds[i], LV_OPA_60, 0);
     }
+    // Date-event garland along the top, behind FIDO (D47); painted by tick_event.
+    for (int i = 0; i < N_BULBS; i++) {
+        float f = i / (float)(N_BULBS - 1);
+        int x = (int)(28 + f * 424) - 5, y = (int)(14 + 22 * sinf((float)M_PI * f)) - 5;
+        F.bulbs[i] = box(scr, x, y, 10, 10, LV_RADIUS_CIRCLE, 0xFFFFFF);
+        show(F.bulbs[i], false);
+    }
+
     // Charging glow on the ground's top edge (V3).
     F.glow = box(scr, 110, 398, 260, 4, 2, C_TEAL);
     lv_obj_set_style_bg_opa(F.glow, 0, 0);
@@ -1291,6 +1397,10 @@ static void build_overlays(lv_obj_t *scr)
         lv_image_set_src(F.sparks[i], &F.spark_img);
         lv_obj_set_clickable(F.sparks[i], false);
         show(F.sparks[i], false);
+    }
+    for (int i = 0; i < N_CONFETTI; i++) {  // birthday confetti (D47), in front of everything
+        F.confetti[i] = box(scr, 0, -40, i % 2 ? 6 : 8, i % 2 ? 10 : 6, 1, BULB_BDAY[i % 4]);
+        show(F.confetti[i], false);
     }
     for (int i = 0; i < N_THINK_DOTS; i++) {
         F.think[i] = box(scr, 240, 20, 8, 8, LV_RADIUS_CIRCLE, C_TEAL);
@@ -1516,6 +1626,11 @@ void face_set_sleeping(bool sleeping)
     F.sleeping = sleeping;
     poke();
     face_set_state(F.state);
+}
+
+void face_set_event(face_event_t event)
+{
+    F.event = event;
 }
 
 bool face_is_sleeping(void)

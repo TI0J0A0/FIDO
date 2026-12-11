@@ -55,5 +55,9 @@ void face_set_timer(int remaining_s);
 void face_set_alarm(bool ringing);
 /* Count as activity (touches on the settings screen), so FIDO doesn't nap meanwhile. */
 void face_poke(void);
+/* ---- D47: date events from the Core ---- */
+typedef enum { FACE_EVENT_NONE = 0, FACE_EVENT_CHRISTMAS, FACE_EVENT_BIRTHDAY } face_event_t;
+/* Christmas season: a garland of slow-blinking lights. Birthday: pastel garland and confetti. */
+void face_set_event(face_event_t event);
 /* Seconds since the last touch, voice turn or wake-up (for the idle nap). */
 float face_idle_seconds(void);

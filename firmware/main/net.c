@@ -637,7 +637,7 @@ esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *ou
     return net_audio_post("/v1/voice", wav, wav_len, "audio/x-fido-adpcm", out, sink, sink_ctx);
 }
 
-esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset)
+esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset, char *event, size_t event_cap)
 {
     if (!net_connected()) {
         return ESP_ERR_INVALID_STATE;
@@ -647,7 +647,7 @@ esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset)
         return ESP_ERR_NO_MEM;
     }
     esp_http_client_set_method(c, HTTP_METHOD_GET);
-    char body[128] = {0};
+    char body[160] = {0};
     esp_err_t err = esp_http_client_open(c, 0);
     if (err == ESP_OK) {
         esp_http_client_fetch_headers(c);
@@ -667,6 +667,19 @@ esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset)
     }
     *epoch = strtoll(e + 8, NULL, 10);
     *utc_offset = (int32_t)strtol(o + 13, NULL, 10);
+    if (event && event_cap) {
+        event[0] = 0;
+        const char *ev = strstr(body, "\"event\": \"");  // Python's json.dumps puts a space
+        if (ev) {
+            ev += 10;
+            size_t n = 0;
+            while (ev[n] && ev[n] != '"' && n + 1 < event_cap) {
+                n++;
+            }
+            memcpy(event, ev, n);
+            event[n] = 0;
+        }
+    }
     return *epoch > 1700000000 ? ESP_OK : ESP_FAIL;
 }
 

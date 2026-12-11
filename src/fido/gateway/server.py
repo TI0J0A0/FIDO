@@ -23,7 +23,8 @@ Endpoints:
   POST /v1/events  body: one device event JSON (the firmware's FIDO_EVT object)
   GET  /v1/visual  -> {"operational_state", "expression"}
   GET  /v1/status   -> diagnostics: uptime, counts, last error, spend vs. caps (D40)
-  GET  /v1/sync     -> {"epoch", "utc_offset"} (the board's clock and time-of-day sky, D39)
+  GET  /v1/sync     -> {"epoch", "utc_offset", "event"} (the board's clock and sky, D39; date
+                       event for the world: "birthday", "christmas" or "", D47)
   POST /v1/reminder body {"id": n} -> spoken reminder of a finished timer (D39)
   POST /v1/topic    body {"reason": "pet" | "wake"} -> FIDO speaks first, or 204 (D39)
 All audio replies are ADPCM when the request has Accept: audio/x-fido-adpcm (D37).
@@ -39,6 +40,7 @@ import time
 import wave
 from collections import deque
 from collections.abc import Callable
+from datetime import date
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 from urllib.parse import quote
@@ -70,6 +72,16 @@ DEVICE_EVENTS = {
     EventType.DEVICE_PETTED.value,  # stroke on the head (mood/familiarity, with a cooldown)
 }
 
+
+
+def date_event(day: date, birthday: str | None) -> str:
+    """The board's world event for a local date (D47): the owner's birthday wins, then the
+    Christmas season (December 1-25). "" for an ordinary day."""
+    if birthday and day.strftime("%m-%d") == birthday:
+        return "birthday"
+    if day.month == 12 and day.day <= 25:
+        return "christmas"
+    return ""
 
 class Reply:
     def __init__(
@@ -356,14 +368,17 @@ class Gateway:
         )
 
     def sync(self) -> Reply:
-        """Clock for the board: Unix time and the owner's UTC offset (time-of-day sky, clock)."""
+        """Clock for the board: Unix time, the owner's UTC offset (time-of-day sky, clock) and
+        today's date event (D47)."""
         now = self.core.clock.now()
-        offset = now.astimezone(self.core.timezone).utcoffset()
+        local = now.astimezone(self.core.timezone)
+        offset = local.utcoffset()
         return json_reply(
             200,
             {
                 "epoch": int(now.timestamp()),
                 "utc_offset": int(offset.total_seconds() if offset else 0),
+                "event": date_event(local.date(), self.core.config.owner_birthday),
             },
         )
 

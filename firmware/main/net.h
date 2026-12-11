@@ -39,8 +39,9 @@ esp_err_t net_voice_turn(const uint8_t *wav, size_t wav_len, gateway_reply_t *ou
 esp_err_t net_audio_post(const char *path, const uint8_t *body, size_t len,
                          const char *content_type, gateway_reply_t *out, net_audio_sink_t sink,
                          void *sink_ctx);
-/* GET /v1/sync: Unix time and the owner's UTC offset in seconds (D39). */
-esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset);
+/* GET /v1/sync: Unix time, the owner's UTC offset in seconds (D39) and today's date event
+   ("birthday", "christmas" or "", D47) copied into `event`. */
+esp_err_t net_get_sync(int64_t *epoch, int32_t *utc_offset, char *event, size_t event_cap);
 /* POST one device event JSON to /v1/events (best effort, short timeout). */
 esp_err_t net_post_event(const char *json);
 /* Once connected, GET /v1/health and log whether the gateway answers (diagnostics). */

@@ -37,7 +37,7 @@ Questions that merely contain the words ("como aumentar o volume da TV?") still 
 
 | Method | Path | Body | Reply |
 |---|---|---|---|
-| GET | `/v1/sync` | - | `{"epoch", "utc_offset"}`: the board's clock (sky, status panel, night nap) |
+| GET | `/v1/sync` | - | `{"epoch", "utc_offset", "event"}`: the board's clock (sky, status panel, night nap) and today's date event, `"birthday"`, `"christmas"` (December 1-25) or `""` (D47) |
 | POST | `/v1/reminder` | `{"id": n}` | Spoken reminder for timer `n` (each id once; unknown id -> generic "timer done") |
 | POST | `/v1/topic` | `{"reason": "pet" or "wake"}` | FIDO speaks first, or **204** when it is not the moment |
 

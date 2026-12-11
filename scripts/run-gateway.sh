@@ -15,6 +15,12 @@ export GEMINI_API_KEY FIDO_DEVICE_TOKEN
 export FIDO_PROVIDER="${FIDO_PROVIDER:-gemini}"
 export FIDO_GEMINI_TIER="${FIDO_GEMINI_TIER:-paid}"
 export FIDO_VOICE_TTS="${FIDO_VOICE_TTS:-gemini}"
+# Owner's birthday for the board's confetti (D47): one line FIDO_OWNER_BIRTHDAY=MM-DD in the
+# git-ignored data/owner.env. Only that exact shape is read (the file is never executed).
+OWNER_BIRTHDAY="$(grep -E '^FIDO_OWNER_BIRTHDAY=[0-9]{2}-[0-9]{2}$' data/owner.env 2>/dev/null | head -1 | cut -d= -f2)"
+if [[ -n "$OWNER_BIRTHDAY" ]]; then
+  export FIDO_OWNER_BIRTHDAY="$OWNER_BIRTHDAY"
+fi
 export PYTHONUNBUFFERED=1
 UV="$(command -v uv || echo /opt/homebrew/bin/uv)"
 exec "$UV" run fido --gateway

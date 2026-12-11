@@ -93,8 +93,8 @@ board never talks to a weather API.
 | V1 | Two eyes, cheeks, chest core and ring, palette 2.0, `FIDO_FACE_DEMO` | Every state readable on the board; p95 ≤ 28 ms, worst frame logged |
 | V2 | Articulated ears (done, section 7b) | Ear poses per state; perf unchanged within 2 ms |
 | V3 | Background reactions per state (section 2), `z` and `?` removed (done, section 7c) | Demo cycle on the board; perf within budget |
-| V4 | Head tilt experiment, then keep or fall back | Measured cost written down; decision recorded |
-| V5 | World: date events first (Christmas, birthday); weather only after the owner picks a source | Each effect within budget |
+| V4 | Head tilt experiment, then keep or fall back (done: fallback kept, section 7d) | Measured cost written down; decision recorded |
+| V5 | World: date events first (Christmas, birthday); weather only after the owner picks a source (date events done, section 7e) | Each effect within budget |
 | V6a | FIDO in the scene (section 8): a small far FIDO walks along the horizon | Walk cycle on the board; perf within budget while walking |
 | V6b | Run to the front: the far FIDO grows in 3-4 fixed sizes, then the full FIDO takes its place | Under 1 s; worst frames logged and accepted by the owner |
 | V6c | Triggers: idle → wander off, touch or talk button → come running, night → lie down on the horizon | Real state always wins (FIDO comes to the front before speaking) |
@@ -191,6 +191,41 @@ Built (cheap versions from section 2):
   crouch-step frames). Normal build at night, neutral: avg 5-6 ms, worst 18-22 ms, 0 over.
 - The demo now includes an `offline` look.
 - **Not verified:** how the world reactions read to a person.
+
+## 7d. V4 result: head tilt, measured and faked (2026-12-10, night sky)
+
+- **Real rotation, measured and dropped:** turning the 240x210 head group 8 degrees with
+  `transform_rotation` (curious and confused, demo build) gave 80-122 ms frames and up to 25 frames over
+  budget per 5 s. Every blink or glance inside the head re-renders the whole head into a layer and turns
+  it again. V3 in the same looks: one ~65 ms palette-swap frame, otherwise under budget.
+- **Kept: a fake tilt.** A pose number `tilt` (-1..1) puts one eye up to 5 px higher than the other;
+  with the asymmetric ears it reads as a tilted head. Curious tilts one way, confused the other. The
+  eyes move every frame anyway, so it costs nothing measurable: same numbers as V3 in those looks.
+- **Not verified:** whether the fake tilt reads as a tilt to a person.
+
+## 7e. V5 results: date events (2026-12-10, night sky)
+
+- **Where the decision lives:** the Core picks today's event and sends it in `/v1/sync` as `event`:
+  `"birthday"` (the owner's birthday wins), `"christmas"` (December 1-25) or `""`. The board only
+  draws it, and re-syncs right after local midnight so the event follows the date.
+- **Birthday is personal data:** it is never in git. One line `FIDO_OWNER_BIRTHDAY=MM-DD` in the
+  git-ignored `data/owner.env`; `scripts/run-gateway.sh` reads only that exact shape (the file is not
+  executed). Without it there is simply no birthday.
+- **Christmas:** a garland of 11 bulbs in a sagging line across the top, behind FIDO, blinking in a
+  slow chase (all bulbs change together a little more than once a second). Measured: avg 5-6 ms, 0
+  frames over budget. Bulbs have no glow: a shadow is recomputed on every redraw.
+- **Birthday:** the garland in pastel colors plus confetti bursts of 4 s (on arrival, every 3 minutes,
+  on a double tap). Weather (rain, snow) is still waiting for the owner to pick a data source.
+- **Confetti, three fixes found by measuring:**
+  1. 18 pieces anywhere: 41 ms average during a burst. Pieces crossing the head force the eye glows
+     to be recomputed. Now 10 pieces, only beside FIDO.
+  2. Still 72 ms frames: LVGL keeps at most 32 dirty areas per frame and redraws the whole screen past
+     that. Each move adds two, and the happy sparkles add more. Now half the pieces move on each tick,
+     and sparkles pause during a burst.
+  3. Result: avg 13 ms, worst 33 ms, 3 frames over budget in the burst window; normal build, Christmas
+     garland on: avg 5 ms, worst 16-23 ms, 0 over.
+- **Not verified:** how the garland and confetti read to a person; the birthday path on a real birthday
+  (tested with a unit test and the demo).
 
 ## 8. FIDO in the scene (owner idea, 2026-12-10; stages V6a-c)
 

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+from datetime import date
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from fido.config import FidoConfig
+from fido.config import ConfigError, FidoConfig, load_config
 from fido.core.clock import FixedClock
 from fido.core.commands import DeviceCommand, format_duration, match_command
 from fido.core.events import EventSource, EventType, new_event
 from fido.gateway import adpcm
+from fido.gateway.server import date_event
 from tests.test_commands import gateway_saying
 from tests.test_gateway import AUTH
 from tests.test_voice import CLIP
@@ -98,4 +101,28 @@ def test_sync_reports_clock(config: FidoConfig, clock: FixedClock) -> None:
     data = json.loads(gw.handle("GET", "/v1/sync", AUTH, b"").body)
     assert data["epoch"] == int(clock.now().timestamp())
     assert isinstance(data["utc_offset"], int)
+    assert data["event"] in {"", "christmas", "birthday"}
     assert gw.handle("GET", "/v1/sync", None, b"").status == 401
+
+
+def test_date_event_birthday_wins_then_christmas_season() -> None:
+    assert date_event(date(2026, 7, 4), None) == ""
+    assert date_event(date(2026, 7, 4), "07-04") == "birthday"
+    assert date_event(date(2026, 12, 1), None) == "christmas"
+    assert date_event(date(2026, 12, 25), None) == "christmas"
+    assert date_event(date(2026, 12, 26), None) == ""
+    assert date_event(date(2026, 12, 10), "12-10") == "birthday"  # birthday beats Christmas
+    assert date_event(date(2026, 11, 30), "12-01") == ""
+
+
+def test_sync_event_uses_owner_birthday(config: FidoConfig, clock: FixedClock) -> None:
+    today = clock.now().astimezone(ZoneInfo(config.timezone)).strftime("%m-%d")
+    gw, _ = gateway_saying(config.model_copy(update={"owner_birthday": today}), clock, "oi")
+    data = json.loads(gw.handle("GET", "/v1/sync", AUTH, b"").body)
+    assert data["event"] == "birthday"
+
+
+def test_owner_birthday_must_be_month_day() -> None:
+    with pytest.raises(ConfigError):
+        load_config(env={"FIDO_OWNER_BIRTHDAY": "1990-07-04"})
+    assert load_config(env={"FIDO_OWNER_BIRTHDAY": "07-04"}).owner_birthday == "07-04"
