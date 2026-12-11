@@ -95,9 +95,9 @@ board never talks to a weather API.
 | V3 | Background reactions per state (section 2), `z` and `?` removed (done, section 7c) | Demo cycle on the board; perf within budget |
 | V4 | Head tilt experiment, then keep or fall back (done: fallback kept, section 7d) | Measured cost written down; decision recorded |
 | V5 | World: date events first (Christmas, birthday); weather only after the owner picks a source (date events done, section 7e) | Each effect within budget |
-| V6a | FIDO in the scene (section 8): a small far FIDO walks along the horizon | Walk cycle on the board; perf within budget while walking |
-| V6b | Run to the front: the far FIDO grows in 3-4 fixed sizes, then the full FIDO takes its place | Under 1 s; worst frames logged and accepted by the owner |
-| V6c | Triggers: idle → wander off, touch or talk button → come running, night → lie down on the horizon | Real state always wins (FIDO comes to the front before speaking) |
+| V6a | FIDO in the scene (section 8): a small far FIDO walks along the horizon (done, section 7f) | Walk cycle on the board; perf within budget while walking |
+| V6b | Run to the front: the far FIDO grows in 3-4 fixed sizes, then the full FIDO takes its place (done, section 7f) | Under 1 s; worst frames logged and accepted by the owner |
+| V6c | Triggers: idle → wander off, touch or talk button → come running, night → lie down on the horizon (done, section 7f) | Real state always wins (FIDO comes to the front before speaking) |
 
 ## 7. V0 + V1 results (board on USB, night sky, brightness 80)
 
@@ -226,6 +226,23 @@ Built (cheap versions from section 2):
      garland on: avg 5 ms, worst 16-23 ms, 0 over.
 - **Not verified:** how the garland and confetti read to a person; the birthday path on a real birthday
   (tested with a unit test and the demo).
+
+## 7f. V6 results: FIDO in the scene (2026-12-11, night sky)
+
+- **Far FIDO:** a small side-view FIDO (64 x 56) drawn once at boot from rounded boxes into
+  ARGB8888 sprites in PSRAM, like the ears: 4 walk frames, sitting and lying, each facing both ways,
+  plus 3 front-view sizes for the run (scale 1, 1.7, 2.6). About 335 KB of PSRAM.
+- **Wandering:** he walks along the horizon at 22 px/s, turns at the edges, and now and then sits
+  for 3-6 s. Measured: avg 1-2 ms a frame (cheaper than home: the big FIDO is hidden).
+- **Leaving and coming back:** full FIDO → big → medium → small (0.12 s each), then he walks off;
+  coming back is the reverse, sliding to the center. About 0.4 s each way. Each trip has one
+  ~41-43 ms frame (the big FIDO and the sprite swap places); accepted as a one-off.
+- **Triggers:** 90 s with no touch or activity sends him for a walk. Any touch, the talk button,
+  speaking, a timer alarm, a pat or a trick brings him back first: the real state always wins.
+  Falling asleep while away, he lies down on the horizon instead of coming back.
+- **Checked on the board:** the demo (`wander`, `wander_nap`), and the real trigger in the normal
+  build ("scene: going for a walk" 90 s after boot). **Not verified:** coming back by touch and talk
+  button on the real board (needs a finger), and how it reads to a person.
 
 ## 8. FIDO in the scene (owner idea, 2026-12-10; stages V6a-c)
 

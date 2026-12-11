@@ -47,6 +47,11 @@
 #define CONFETTI_S 4.0f   // one confetti burst lasts this long
 #define CONFETTI_EVERY_S 180.0f
 #define CROUCH_STEP 7     // px per crouch step (V3)
+#define AWAY_AFTER_S 90.0f  // idle this long: FIDO goes for a walk in the scene (V6)
+#define FAR_W 64            // far FIDO sprite size at scale 1
+#define FAR_H 56
+#define FAR_GROUND_Y 402    // where the far FIDO's feet touch the horizon
+#define N_FRONT 3           // sizes of the run toward the camera
 #define TILT_PX 5         // eye height difference at full fake tilt, each way (V4)
 #define HEART_PX 28
 
@@ -89,6 +94,7 @@ typedef struct {
     int expression;
     bool sleeping, alarm, pat, fake_voice, offline;
     face_event_t event;
+    bool away;  // demo only: force the walk in the scene (V6)
 } face_look_t;
 
 /* Sky by time of day (D39): gradient top/bottom, ground, and what shows up in it. */
@@ -156,6 +162,14 @@ static struct {
     int bulb_phase;
     lv_obj_t *confetti[N_CONFETTI];
     float conf_t, conf_x0[N_CONFETTI], conf_speed[N_CONFETTI], next_burst;
+    // FIDO in the scene (V6)
+    int scene;            // scene_t
+    int scene_step;
+    float scene_t, far_x, far_next, walk_t;
+    int far_dir, far_mode, walk_frame;
+    lv_obj_t *far;
+    const lv_image_dsc_t *far_src;
+    int far_set_x, far_set_y;
 
     // touch gestures
     lv_point_t g_start, g_last;
@@ -688,11 +702,289 @@ static void tick_event(const face_look_t *L, bool asleep, float dt)
     }
 }
 
+/* ------------------------------------------------------------------ FIDO in the scene (V6) */
+
+/* Far FIDO: a small FIDO that walks on the horizon while nobody is around, and runs to the
+   front (three growing sizes, then the full FIDO) when called. Every pose is drawn once at boot
+   from a few rounded boxes into ARGB8888 sprites in PSRAM, like the ears: moving him only swaps
+   images and moves a small one. Level of detail: far away, a simple FIDO is enough. */
+typedef struct {
+    float cx, cy, hw, hh, r;  // rounded box in sprite units (a circle is hw == hh == r)
+    uint32_t color;
+} shape_t;
+
+typedef enum { SCENE_HOME = 0, SCENE_LEAVING, SCENE_AWAY, SCENE_COMING } scene_t;
+typedef enum { FAR_WALK = 0, FAR_SIT, FAR_LIE } far_mode_t;
+
+static lv_image_dsc_t s_walk[2][4], s_sit[2], s_lie[2], s_front[N_FRONT];
+static const float FRONT_SCALE[N_FRONT] = {1.0f, 1.7f, 2.6f};
+static const int FRONT_BOTTOM[N_FRONT] = {FAR_GROUND_Y, 430, 458};
+
+/* Paint shapes in order ("over" blending, antialiased edges) into a w x h sprite. */
+static void raster(lv_image_dsc_t *d, int w, int h, float scale, const shape_t *sh, int n,
+                   bool mirror)
+{
+    uint8_t *px = heap_caps_calloc((size_t)w * h, 4, MALLOC_CAP_SPIRAM);
+    if (!px) {
+        return;
+    }
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float sx = ((mirror ? w - 1 - x : x) + 0.5f) / scale, sy = (y + 0.5f) / scale;
+            float r = 0, g = 0, b = 0, a = 0;
+            for (int k = 0; k < n; k++) {
+                const shape_t *q = &sh[k];
+                float d = rbox_sdf(sx, sy, q->cx, q->cy, q->hw, q->hh, q->r) * scale;
+                float c = fminf(1, fmaxf(0, 0.5f - d));
+                if (c <= 0) {
+                    continue;
+                }
+                float na = c + a * (1 - c);
+                float cr = (q->color >> 16) & 0xFF, cg = (q->color >> 8) & 0xFF, cb = q->color & 0xFF;
+                r = (cr * c + r * a * (1 - c)) / na;
+                g = (cg * c + g * a * (1 - c)) / na;
+                b = (cb * c + b * a * (1 - c)) / na;
+                a = na;
+            }
+            uint8_t *p = px + 4 * (y * w + x);
+            p[0] = (uint8_t)b;
+            p[1] = (uint8_t)g;
+            p[2] = (uint8_t)r;
+            p[3] = (uint8_t)(a * 255);
+        }
+    }
+    d->header.magic = LV_IMAGE_HEADER_MAGIC;
+    d->header.cf = LV_COLOR_FORMAT_ARGB8888;
+    d->header.w = (uint32_t)w;
+    d->header.h = (uint32_t)h;
+    d->header.stride = (uint32_t)w * 4;
+    d->data_size = (uint32_t)(w * h * 4);
+    d->data = px;
+}
+
+/* Side view facing right, 64 x 56. step: leg offset for the walk (-3..3); pose: walk/sit/lie. */
+static int side_shapes(shape_t *o, float step, far_mode_t pose)
+{
+    int n = 0;
+    if (pose == FAR_LIE) {  // lying on the ground, eyes closed
+        o[n++] = (shape_t){10, 46, 5, 2, 2, C_BODY};           // tail
+        o[n++] = (shape_t){30, 47, 21, 7, 7, C_BODY};          // body
+        o[n++] = (shape_t){51, 44, 11, 9, 8, C_SHELL};         // head
+        o[n++] = (shape_t){43, 37, 7, 3, 3, C_SHELL};          // ear, drooped back
+        o[n++] = (shape_t){54, 45, 7, 5, 4, C_VISOR};          // visor
+        o[n++] = (shape_t){55, 45, 3, 1, 1, C_TEAL};           // closed eye
+        return n;
+    }
+    if (pose == FAR_SIT) {
+        o[n++] = (shape_t){8, 44, 5, 2, 2, C_BODY};            // tail on the ground
+        o[n++] = (shape_t){20, 46, 9, 7, 6, C_LEG_BACK};       // folded back legs
+        o[n++] = (shape_t){28, 36, 13, 11, 9, C_BODY};         // body, upright
+        o[n++] = (shape_t){38, 47, 3, 7, 3, C_LEG};            // front legs
+        o[n++] = (shape_t){45, 47, 3, 7, 3, C_LEG};
+        o[n++] = (shape_t){38, 25, 3, 6, 2, C_COLLAR};
+        o[n++] = (shape_t){45, 17, 12, 11, 9, C_SHELL};        // head
+        o[n++] = (shape_t){40, 5, 4, 7, 4, C_SHELL};           // ear
+        o[n++] = (shape_t){40, 1.5f, 2, 2, 2, C_AMBER};
+        o[n++] = (shape_t){49, 18, 7, 6, 5, C_VISOR};
+        o[n++] = (shape_t){51, 17, 2.5f, 2.5f, 2.5f, C_TEAL};
+        return n;
+    }
+    float bob = fabsf(step) > 1 ? 0 : 1;  // the body dips a pixel between strides
+    o[n++] = (shape_t){10, 27 + bob - step * 0.3f, 6, 2, 2, C_BODY};  // tail, wagging with the stride
+    o[n++] = (shape_t){16 - step, 46, 3, 7, 3, C_LEG_BACK};          // far legs (darker)
+    o[n++] = (shape_t){40 + step, 46, 3, 7, 3, C_LEG_BACK};
+    o[n++] = (shape_t){30, 34 + bob, 18, 9, 9, C_BODY};              // body
+    o[n++] = (shape_t){21 + step, 47, 3, 7, 3, C_LEG};               // near legs
+    o[n++] = (shape_t){45 - step, 47, 3, 7, 3, C_LEG};
+    o[n++] = (shape_t){41, 29 + bob, 3, 6, 2, C_COLLAR};
+    o[n++] = (shape_t){49, 21 + bob, 12, 11, 9, C_SHELL};            // head
+    o[n++] = (shape_t){44, 9 + bob, 4, 7, 4, C_SHELL};               // ear
+    o[n++] = (shape_t){44, 5.5f + bob, 2, 2, 2, C_AMBER};
+    o[n++] = (shape_t){53, 22 + bob, 7, 6, 5, C_VISOR};
+    o[n++] = (shape_t){55, 21 + bob, 2.5f, 2.5f, 2.5f, C_TEAL};
+    return n;
+}
+
+/* Front view, 64 x 60 at scale 1: running toward the camera. */
+static int front_shapes(shape_t *o)
+{
+    int n = 0;
+    o[n++] = (shape_t){24, 52, 5, 7, 4, C_LEG};
+    o[n++] = (shape_t){40, 52, 5, 7, 4, C_LEG};
+    o[n++] = (shape_t){32, 42, 16, 11, 10, C_BODY};
+    o[n++] = (shape_t){32, 40, 4, 4, 4, C_PANEL};
+    o[n++] = (shape_t){32, 40, 2.5f, 2.5f, 2.5f, C_TEAL};
+    o[n++] = (shape_t){16, 9, 4, 8, 4, C_SHELL};
+    o[n++] = (shape_t){48, 9, 4, 8, 4, C_SHELL};
+    o[n++] = (shape_t){16, 4, 2.5f, 2.5f, 2.5f, C_AMBER};
+    o[n++] = (shape_t){48, 4, 2.5f, 2.5f, 2.5f, C_AMBER};
+    o[n++] = (shape_t){32, 22, 18, 15, 13, C_SHELL};
+    o[n++] = (shape_t){32, 24, 13, 8, 7, C_VISOR};
+    o[n++] = (shape_t){27, 24, 2.5f, 3.5f, 2.5f, C_TEAL};
+    o[n++] = (shape_t){37, 24, 2.5f, 3.5f, 2.5f, C_TEAL};
+    return n;
+}
+
+static void make_far_sprites(void)
+{
+    shape_t sh[16];
+    static const float STEPS[4] = {3, 0, -3, 0};
+    for (int f = 0; f < 4; f++) {
+        int n = side_shapes(sh, STEPS[f], FAR_WALK);
+        raster(&s_walk[0][f], FAR_W, FAR_H, 1, sh, n, false);
+        raster(&s_walk[1][f], FAR_W, FAR_H, 1, sh, n, true);
+    }
+    int n = side_shapes(sh, 0, FAR_SIT);
+    raster(&s_sit[0], FAR_W, FAR_H, 1, sh, n, false);
+    raster(&s_sit[1], FAR_W, FAR_H, 1, sh, n, true);
+    n = side_shapes(sh, 0, FAR_LIE);
+    raster(&s_lie[0], FAR_W, FAR_H, 1, sh, n, false);
+    raster(&s_lie[1], FAR_W, FAR_H, 1, sh, n, true);
+    n = front_shapes(sh);
+    for (int k = 0; k < N_FRONT; k++) {
+        float sc = FRONT_SCALE[k];
+        raster(&s_front[k], (int)(64 * sc), (int)(60 * sc), sc, sh, n, false);
+    }
+}
+
+/* Show `src` with its bottom center at (cx, bottom). Only changes reach LVGL. */
+static void far_show(const lv_image_dsc_t *src, int cx, int bottom)
+{
+    if (!src || !src->data) {
+        return;
+    }
+    if (src != F.far_src) {
+        F.far_src = src;
+        lv_image_set_src(F.far, src);
+    }
+    int x = cx - (int)src->header.w / 2, y = bottom - (int)src->header.h;
+    if (x != F.far_set_x || y != F.far_set_y) {
+        F.far_set_x = x;
+        F.far_set_y = y;
+        lv_obj_set_pos(F.far, x, y);
+    }
+    show(F.far, true);
+}
+
+#define SCENE_STEP_S 0.12f  // each size of the run lasts this long
+
+static void tick_scene(const face_look_t *L, bool asleep, float dt)
+{
+    // The real state always wins: anything FIDO has to show or say happens at the front.
+    bool must_home = L->activity != FACE_ACTIVITY_NONE || L->alarm || L->state != FACE_IDLE ||
+                     F.trick_t > 0 || F.pat_t > 0;
+    bool away_now = F.scene == SCENE_AWAY || F.scene == SCENE_LEAVING;
+    bool want_away;
+#if CONFIG_FIDO_FACE_DEMO
+    if (F.demo_name) {
+        want_away = L->away && !must_home;
+    } else
+#endif
+    {
+        // Asleep he stays where he is (a nap pokes the idle clock); awake, a long quiet sends
+        // him for a walk and any touch, word or event brings him back.
+        want_away = !must_home && (asleep ? away_now : F.t - F.last_activity > AWAY_AFTER_S);
+    }
+
+    F.scene_t += dt;
+    switch (F.scene) {
+    case SCENE_HOME:
+        if (want_away && s_front[N_FRONT - 1].data) {
+            ESP_LOGI(TAG, "scene: going for a walk");
+            F.scene = SCENE_LEAVING;
+            F.scene_step = 0;
+            F.scene_t = 0;
+            show(F.rig, false);
+            far_show(&s_front[N_FRONT - 1], 240, FRONT_BOTTOM[N_FRONT - 1]);
+        }
+        break;
+    case SCENE_LEAVING:  // full -> big -> medium -> small, then he turns and walks
+        if (!want_away) {
+            F.scene = SCENE_COMING;
+            F.scene_step = N_FRONT - 1 - F.scene_step;
+            F.scene_t = 0;
+            break;
+        }
+        if (F.scene_t >= SCENE_STEP_S) {
+            F.scene_t = 0;
+            if (++F.scene_step < N_FRONT) {
+                int k = N_FRONT - 1 - F.scene_step;
+                far_show(&s_front[k], 240, FRONT_BOTTOM[k]);
+            } else {
+                F.scene = SCENE_AWAY;
+                F.far_x = 240;
+                F.far_dir = (esp_random() % 2) ? 1 : -1;
+                F.far_mode = FAR_WALK;
+                F.far_next = F.t + frand(6, 12);
+            }
+        }
+        break;
+    case SCENE_AWAY:
+        if (!want_away) {
+            F.scene = SCENE_COMING;
+            F.scene_step = 0;
+            F.scene_t = 0;
+            far_show(&s_front[0], (int)F.far_x, FRONT_BOTTOM[0]);
+            break;
+        }
+        {
+            int dir = F.far_dir > 0 ? 0 : 1;
+            if (asleep) {
+                F.far_mode = FAR_LIE;
+            } else if (F.far_mode == FAR_LIE) {
+                F.far_mode = FAR_SIT;
+            }
+            if (!asleep && F.t >= F.far_next) {  // now and then: sit for a bit, then walk on
+                F.far_mode = F.far_mode == FAR_WALK ? FAR_SIT : FAR_WALK;
+                F.far_next = F.t + (F.far_mode == FAR_SIT ? frand(3, 6) : frand(6, 14));
+                if (F.far_mode == FAR_WALK && (esp_random() % 3) == 0) {
+                    F.far_dir = -F.far_dir;
+                }
+            }
+            if (F.far_mode == FAR_WALK) {
+                F.far_x += F.far_dir * 22 * dt;  // px per second
+                if (F.far_x < 40 || F.far_x > 440) {
+                    F.far_dir = F.far_x < 40 ? 1 : -1;
+                    F.far_x = fminf(440, fmaxf(40, F.far_x));
+                }
+                F.walk_t += dt;
+                if (F.walk_t >= 0.16f) {
+                    F.walk_t = 0;
+                    F.walk_frame = (F.walk_frame + 1) % 4;
+                }
+                far_show(&s_walk[F.far_dir > 0 ? 0 : 1][F.walk_frame], (int)F.far_x, FAR_GROUND_Y);
+            } else {
+                far_show(F.far_mode == FAR_LIE ? &s_lie[dir] : &s_sit[dir], (int)F.far_x,
+                         FAR_GROUND_Y);
+            }
+        }
+        break;
+    case SCENE_COMING:  // small -> medium -> big, sliding to the center, then the full FIDO
+        if (F.scene_t >= SCENE_STEP_S) {
+            F.scene_t = 0;
+            if (++F.scene_step < N_FRONT) {
+                int k = F.scene_step;
+                int cx = (int)(F.far_x + (240 - F.far_x) * k / (float)(N_FRONT - 1));
+                far_show(&s_front[k], cx, FRONT_BOTTOM[k]);
+            } else {
+                ESP_LOGI(TAG, "scene: back home");
+                F.scene = SCENE_HOME;
+                show(F.far, false);
+                show(F.rig, true);
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 static void tick_world(const face_look_t *L, bool asleep, float dt)
 {
     // Happy: a few sparkles rise beside him.
     bool happy = !asleep && L->state == FACE_IDLE && L->activity == FACE_ACTIVITY_NONE &&
-                 L->expression == 1 && F.spark_img.data && F.conf_t <= 0;  // not with confetti
+                 L->expression == 1 && F.spark_img.data && F.conf_t <= 0 &&  // not with confetti
+                 F.scene == SCENE_HOME;
     if (happy && F.t >= F.next_spark_t) {
         for (int i = 0; i < N_SPARKS; i++) {
             if (F.spark_t[i] <= 0) {
@@ -949,7 +1241,8 @@ static void rebase_time(void)
 {
     float *stamps[] = {&F.t,           &F.next_blink,   &F.next_glance,         &F.last_tap_t,
                        &F.next_heart_t, &F.last_activity, &F.next_idle_act,     &F.status_until,
-                       &F.next_status_refresh, &F.next_twitch, &F.next_spark_t, &F.next_burst};
+                       &F.next_status_refresh, &F.next_twitch, &F.next_spark_t, &F.next_burst,
+                       &F.far_next};
     for (size_t i = 0; i < sizeof stamps / sizeof stamps[0]; i++) {
         *stamps[i] -= T_REBASE_S;
     }
@@ -963,7 +1256,7 @@ static face_look_t current_look(void)
     }
 #endif
     return (face_look_t){F.state, F.activity, F.expression, F.sleeping, F.alarm, false, false,
-                         !F.wifi, F.event};
+                         !F.wifi, F.event, false};
 }
 
 /* The look as numbers: base pose for the power state, then the Core's expression, the voice
@@ -1219,6 +1512,8 @@ static const demo_step_t DEMO[] = {
     {"offline", {.state = FACE_IDLE, .offline = true}},
     {"christmas", {.state = FACE_IDLE, .event = FACE_EVENT_CHRISTMAS}},
     {"birthday", {.state = FACE_IDLE, .event = FACE_EVENT_BIRTHDAY, .expression = 1}},
+    {"wander", {.state = FACE_IDLE, .away = true}},
+    {"wander_nap", {.state = FACE_IDLE, .away = true, .sleeping = true}},
 };
 
 static void demo_next(lv_timer_t *t)
@@ -1345,6 +1640,7 @@ static void tick(lv_timer_t *timer)
                  L.activity == FACE_SPEAKING;
     refresh_sky(mood_for(&L, asleep));
     tick_sky(dt, still);
+    tick_scene(&L, asleep, dt);
     tick_world(&L, asleep, dt);
     tick_hearts(dt);
     tick_status();
@@ -1458,6 +1754,13 @@ void face_create(face_touch_cb_t on_touch)
     lv_obj_add_event_cb(scr, on_release, LV_EVENT_RELEASED, NULL);
 
     build_sky(scr);  // behind FIDO
+
+    // FIDO in the scene (V6): the far FIDO, hidden while the full one is home.
+    make_far_sprites();
+    F.far = lv_image_create(scr);
+    lv_obj_set_clickable(F.far, false);
+    show(F.far, false);
+    F.far_set_x = F.far_set_y = -1000;
 
     F.rig = lv_obj_create(scr);
     lv_obj_remove_style_all(F.rig);
